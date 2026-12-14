@@ -8,8 +8,8 @@ github.com/akrylysov/pogreb v0.10.3-0.20240803013244-523613e335e9 h1:GnBlbnor8ge
 github.com/akrylysov/pogreb v0.10.3-0.20240803013244-523613e335e9/go.mod h1:fPb3n+7H42SxX84B4/os7POrR+UGRKSRr3kNS5+xq/c=
 github.com/anyproto/any-store v1.0.4 h1:q5svT/eGw1vkiXyheRhcYCE+0gt+N35hr+CGgMim9ys=
 github.com/anyproto/any-store v1.0.4/go.mod h1:8cqb52gjZSaYnlybugqpSqSG1RQygY96D2vWMbSJsLo=
-github.com/anyproto/any-sync v0.13.13-0.20261213202910-d3b271413c21 h1:zOqvvdMpUnupWQU2xLG2EciZs2wcQo2kCa3TEZzMBAs=
-github.com/anyproto/any-sync v0.13.13-0.20261213202910-d3b271413c21/go.mod h1:e/XQlMqb41BLX7j5/ihnnbFi5Osj0A9G4szrWCXHr/c=
+github.com/anyproto/any-sync v0.13.13-0.20261214162204-8c302b031f78 h1:wLxmOeErxN7PHLS75K4ftS5sEcf1jm6GDjX6e4Rgh4Y=
+github.com/anyproto/any-sync v0.13.13-0.20261214162204-8c302b031f78/go.mod h1:e/XQlMqb41BLX7j5/ihnnbFi5Osj0A9G4szrWCXHr/c=
 github.com/anyproto/go-bip39 v1.0.0 h1:T6/7WowKYDeyuX/QyXtt98ZX0XXaoOh17M/LFF2M5yk=
 github.com/anyproto/go-bip39 v1.0.0/go.mod h1:l0rcxmXRyiWAYzE1noMAc4qbeNrbhUwxM3rqSO9ILwo=
 github.com/anyproto/go-chash v0.1.0 h1:I9meTPjXFRfXZHRJzjOHC/XF7Q5vzysKkiT/grsogXY=
