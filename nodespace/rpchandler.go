@@ -5,8 +5,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
+	"github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
@@ -14,7 +17,6 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/nodeconf"
 	"go.uber.org/zap"
-	"golang.org/x/exp/slices"
 )
 
 type rpcHandler struct {
@@ -63,6 +65,16 @@ func (r *rpcHandler) AclAddRecord(ctx context.Context, request *spacesyncproto.A
 			zap.Error(err),
 		)
 	}()
+	if request.SpaceId == "" {
+		return nil, spacesyncproto.ErrUnexpected
+	}
+	if !r.s.auth.IsAllow(ctx, auth.Action{
+		SpaceId: request.SpaceId,
+		Op:      "aclAddRecord",
+		Perm:    authproto.Permission_SyncWrite,
+	}) {
+		return nil, auth.ErrGrantRequired
+	}
 	var record = &consensusproto.RawRecord{}
 	if err = record.UnmarshalVT(request.Payload); err != nil {
 		return
@@ -217,6 +229,13 @@ func (r *rpcHandler) SpacePush(ctx context.Context, req *spacesyncproto.SpacePus
 	peerId, err := peer.CtxPeerId(ctx)
 	if err != nil {
 		return
+	}
+	if !r.s.auth.IsAllow(ctx, auth.Action{
+		SpaceId: spaceId,
+		Op:      "spacePush",
+		Perm:    authproto.Permission_SyncWrite,
+	}) {
+		return nil, auth.ErrGrantRequired
 	}
 
 	if !slices.Contains(r.s.confService.NodeTypes(peerId), nodeconf.NodeTypeTree) {

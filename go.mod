@@ -6,7 +6,7 @@ require (
 	github.com/ahmetb/govvv v0.3.0
 	github.com/akrylysov/pogreb v0.10.3-0.20240803013244-523613e335e9
 	github.com/anyproto/any-store v1.0.4
-	github.com/anyproto/any-sync v0.13.13-0.20261214162204-8c302b031f78
+	github.com/anyproto/any-sync v0.13.13-0.20261214172109-b30760d739bc
 	github.com/anyproto/go-chash v0.1.0
 	github.com/anyproto/go-sqlite v1.4.2-any
 	github.com/aws/aws-sdk-go v1.55.8

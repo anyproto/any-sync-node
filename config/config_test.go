@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/anyproto/any-sync/auth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -24,5 +26,35 @@ func TestNewFromFile_StorageAnyStoreSynchronous(t *testing.T) {
 		c, err := NewFromFile(path)
 		require.NoError(t, err)
 		assert.Equal(t, tc.want, c.GetStorage().AnyStoreSynchronous)
+	}
+}
+
+func TestNewFromFile_Auth(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want auth.Config
+	}{
+		{
+			name: "omitted",
+			yaml: "storage:\n  anyStorePath: anyDb\n",
+			want: auth.Config{},
+		},
+		{
+			name: "explicit",
+			yaml: "auth:\n  enforced: true\n  maxReceiptPeriod: 12h\n",
+			want: auth.Config{
+				Enforced:         true,
+				MaxReceiptPeriod: 12 * time.Hour,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.yaml), 0o644))
+			c, err := NewFromFile(path)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, c.GetAuth())
+		})
 	}
 }

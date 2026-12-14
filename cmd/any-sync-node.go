@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/app/debugstat"
+	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/commonspace/credentialprovider"
 	"github.com/anyproto/any-sync/consensus/consensusclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
@@ -140,6 +141,7 @@ func Bootstrap(a *app.App) {
 		Register(migrator.New()).
 		Register(syncqueues.New()).
 		Register(server.New()).
+		Register(auth.New()).
 		Register(peerservice.New()).
 		Register(pool.New()).
 		Register(nodeclient.New()).

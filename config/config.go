@@ -6,6 +6,7 @@ import (
 	commonaccount "github.com/anyproto/any-sync/accountservice"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/commonspace/config"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/net/rpc"
@@ -61,6 +62,7 @@ type Config struct {
 	Resharder                resharder.Config       `yaml:"resharder"`
 	Repairer                 repairer.Config        `yaml:"repairer"`
 	Secure                   secureservice.Config   `yaml:"secure"`
+	Auth                     auth.Config            `yaml:"auth"`
 }
 
 func (c Config) Init(a *app.App) (err error) {
@@ -153,4 +155,9 @@ func (c Config) GetResharder() resharder.Config {
 
 func (c Config) GetRepairer() repairer.Config {
 	return c.Repairer
+}
+
+// GetAuth returns the sync grant auth configuration.
+func (c Config) GetAuth() auth.Config {
+	return c.Auth
 }
