@@ -148,6 +148,7 @@ func Bootstrap(a *app.App) {
 		Register(consensusclient.New()).
 		Register(nodespace.NewStreamOpener()).
 		Register(streampool.New()).
+		Register(nodespace.NewWriteGate()).
 		Register(nodehead.New()).
 		Register(nodecache.New(200)).
 		Register(hotsync.New()).

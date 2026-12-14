@@ -14,6 +14,8 @@ import (
 	"github.com/anyproto/any-sync/accountservice"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/pubsub"
@@ -49,6 +51,7 @@ type relay struct {
 	nodeconf   nodeconf.Service
 	pool       pool.Pool
 	nodeSpace  nodespace.Service
+	auth       auth.AuthService
 	account    *accountdata.AccountKeys
 	engine     pubsub.Service
 	selfPeerId string
@@ -69,6 +72,7 @@ func (r *relay) Init(a *app.App) (err error) {
 	r.nodeconf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
 	r.pool = a.MustComponent(pool.CName).(pool.Service)
 	r.nodeSpace = a.MustComponent(nodespace.CName).(nodespace.Service)
+	r.auth = a.MustComponent(auth.CName).(auth.AuthService)
 	r.account = a.MustComponent(accountservice.CName).(accountservice.Service).Account()
 	r.selfPeerId = r.account.PeerId
 	r.ctx, r.ctxCancel = context.WithCancel(context.Background())
@@ -77,9 +81,10 @@ func (r *relay) Init(a *app.App) (err error) {
 
 	m, _ := a.Component(metric.CName).(metric.Metric)
 	r.engine = pubsub.New(pubsub.Deps{
-		Relay:      r,
-		Membership: r,
-		Metric:     m,
+		Relay:       r,
+		Membership:  r,
+		PublishGate: r,
+		Metric:      m,
 		// Crypto is nil: the node relays ciphertext it cannot read.
 		// Peers is nil: the node routes via Relay, not a client peer provider.
 	})
@@ -159,6 +164,22 @@ func (r *relay) permissions(ctx context.Context, spaceId string, identity crypto
 	acl.RLock()
 	defer acl.RUnlock()
 	return acl.AclState().Permissions(identity), nil
+}
+
+//
+// pubsub.PublishGate
+//
+
+// AllowPublish reports whether the peer behind ctx holds a sync write grant for spaceId.
+func (r *relay) AllowPublish(ctx context.Context, spaceId string) bool {
+	if r.auth == nil {
+		return true
+	}
+	return r.auth.IsAllow(ctx, auth.Action{
+		SpaceId: spaceId,
+		Op:      "pubsubPublish",
+		Perm:    authproto.Permission_SyncWrite,
+	})
 }
 
 //
