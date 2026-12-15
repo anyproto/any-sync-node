@@ -107,6 +107,7 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 	}
 	sp, err := s.spaceGetter.GetSpace(peerCtx, spaceId)
 	if err != nil {
+		objectmessages.FreeHeadUpdate(syncMsg)
 		return
 	}
 	return sp.HandleMessage(peerCtx, syncMsg)

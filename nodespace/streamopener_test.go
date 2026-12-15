@@ -2,6 +2,7 @@ package nodespace
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -230,6 +231,27 @@ func TestStreamOpener_HandleMessage(t *testing.T) {
 			require.NoError(t, fx.opener.HandleMessage(ctx, testClientPeerId, hu))
 		}
 		assert.Equal(t, int32(3), fx.spaceGetter.calls.Load())
+		assert.Empty(t, fx.streamPool.notices())
+	})
+
+	t.Run("GetSpace error after IsAllow frees HeadUpdate buffer and returns error", func(t *testing.T) {
+		fx := newStreamOpenerFixture(t)
+		ctx := peerProtoCtx(testClientPeerId, 14)
+		wantErr := errors.New("space load failed")
+		fx.spaceGetter.getFn = func(_ context.Context, id string) (NodeSpace, error) {
+			assert.Equal(t, testStreamSpaceId, id)
+			return nil, wantErr
+		}
+		fx.mockAuth.EXPECT().IsAllow(ctx, auth.Action{
+			SpaceId: testStreamSpaceId,
+			Op:      "objectSyncStream",
+			Perm:    authproto.Permission_SyncWrite,
+		}).Return(true)
+
+		hu := newHeadUpdateMsg(t, testStreamSpaceId, []byte("head-update"))
+		err := fx.opener.HandleMessage(ctx, testClientPeerId, hu)
+		require.ErrorIs(t, err, wantErr)
+		assert.Nil(t, hu.Bytes)
 		assert.Empty(t, fx.streamPool.notices())
 	})
 }

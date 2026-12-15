@@ -21,6 +21,7 @@ const (
 	writeDeniedMinProtoVersion = uint32(14)
 	writeDeniedCooldown        = 10 * time.Second
 	writeDeniedRingCap         = 4096
+	maxNoticesPerPeer          = 128
 )
 
 // WriteDeniedNotifier sends rate-limited write-denial notices to peers.
@@ -39,6 +40,7 @@ type noticeKey [sha256.Size]byte
 type noticeNode struct {
 	at   time.Time
 	key  noticeKey
+	peer noticeKey
 	prev int32
 	next int32
 }
@@ -49,6 +51,7 @@ type writeGate struct {
 	pool       pool.Pool
 	now        func() time.Time
 	index      map[noticeKey]int32
+	peerCounts map[noticeKey]uint16
 	nodes      []noticeNode
 	cooldown   time.Duration
 	cap        int
@@ -93,7 +96,8 @@ func (g *writeGate) NotifyWriteDenied(peerCtx context.Context, spaceId string) {
 		return
 	}
 	key := makeNoticeKey(peerId, spaceId)
-	at, ok := g.allowNotice(key)
+	peerKey := makePeerKey(peerId)
+	at, ok := g.allowNotice(key, peerKey)
 	if !ok {
 		return
 	}
@@ -117,7 +121,7 @@ func (g *writeGate) peerProtoVersion(peerCtx context.Context, peerId string) uin
 	return 0
 }
 
-func (g *writeGate) allowNotice(key noticeKey) (time.Time, bool) {
+func (g *writeGate) allowNotice(key, peerKey noticeKey) (time.Time, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -134,12 +138,13 @@ func (g *writeGate) allowNotice(key noticeKey) (time.Time, bool) {
 		return now, true
 	}
 
-	if len(g.index) >= g.cap {
+	if len(g.index) >= g.cap || g.peerCounts[peerKey] >= maxNoticesPerPeer {
 		return time.Time{}, false
 	}
 
-	slot := g.allocSlot(key, now)
+	slot := g.allocSlot(key, peerKey, now)
 	g.index[key] = slot
+	g.peerCounts[peerKey]++
 	g.pushTail(slot)
 	return now, true
 }
@@ -159,21 +164,27 @@ func (g *writeGate) evictExpired(now time.Time) {
 	}
 }
 
-func (g *writeGate) allocSlot(key noticeKey, now time.Time) int32 {
+func (g *writeGate) allocSlot(key, peerKey noticeKey, now time.Time) int32 {
 	if g.free >= 0 {
 		slot := g.free
 		g.free = g.nodes[slot].next
-		g.nodes[slot] = noticeNode{at: now, key: key, prev: -1, next: -1}
+		g.nodes[slot] = noticeNode{at: now, key: key, peer: peerKey, prev: -1, next: -1}
 		return slot
 	}
 	slot := int32(len(g.nodes))
-	g.nodes = append(g.nodes, noticeNode{at: now, key: key, prev: -1, next: -1})
+	g.nodes = append(g.nodes, noticeNode{at: now, key: key, peer: peerKey, prev: -1, next: -1})
 	return slot
 }
 
 func (g *writeGate) freeSlot(slot int32) {
+	n := g.nodes[slot]
 	g.unlink(slot)
-	delete(g.index, g.nodes[slot].key)
+	delete(g.index, n.key)
+	if cnt := g.peerCounts[n.peer]; cnt <= 1 {
+		delete(g.peerCounts, n.peer)
+	} else {
+		g.peerCounts[n.peer] = cnt - 1
+	}
 	g.nodes[slot] = noticeNode{prev: -1, next: g.free}
 	g.free = slot
 }
@@ -214,15 +225,25 @@ func newWriteGate(ringCap int, cooldown time.Duration) *writeGate {
 	}
 	initCap := min(ringCap, 64)
 	return &writeGate{
-		now:      time.Now,
-		index:    make(map[noticeKey]int32, initCap),
-		nodes:    make([]noticeNode, 0, initCap),
-		cooldown: cooldown,
-		cap:      ringCap,
-		head:     -1,
-		tail:     -1,
-		free:     -1,
+		now:        time.Now,
+		index:      make(map[noticeKey]int32, initCap),
+		peerCounts: make(map[noticeKey]uint16, initCap),
+		nodes:      make([]noticeNode, 0, initCap),
+		cooldown:   cooldown,
+		cap:        ringCap,
+		head:       -1,
+		tail:       -1,
+		free:       -1,
 	}
+}
+
+func makePeerKey(peerId string) noticeKey {
+	var stack [256]byte
+	if len(peerId) <= len(stack) {
+		n := copy(stack[:], peerId)
+		return sha256.Sum256(stack[:n])
+	}
+	return sha256.Sum256([]byte(peerId))
 }
 
 func makeNoticeKey(peerId, spaceId string) noticeKey {

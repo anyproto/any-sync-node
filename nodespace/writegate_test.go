@@ -253,6 +253,7 @@ func TestWriteGate_AllowAndDeny(t *testing.T) {
 
 		fx.gate.mu.Lock()
 		assert.Empty(t, fx.gate.index)
+		assert.Empty(t, fx.gate.peerCounts)
 		assert.Equal(t, int32(-1), fx.gate.head)
 		assert.Equal(t, int32(-1), fx.gate.tail)
 		assert.Equal(t, int32(0), fx.gate.free)
@@ -348,19 +349,53 @@ func TestWriteGate_CooldownAndRingEviction(t *testing.T) {
 		require.Len(t, fx.streamPool.notices(), 6)
 	})
 
+	t.Run("per-peer slot cap prevents single flooding peer from starving other peers", func(t *testing.T) {
+		fx := newWriteGateFixture(t, writeDeniedRingCap, false)
+		flooderCtx := peerProtoCtx("peer-flooder", 14)
+		honestCtx := peerProtoCtx("peer-honest", 14)
+
+		for i := range 250 {
+			fx.gate.NotifyWriteDenied(flooderCtx, fmt.Sprintf("space.%d", i))
+		}
+		require.Len(t, fx.streamPool.notices(), maxNoticesPerPeer)
+
+		fx.gate.mu.Lock()
+		assert.Equal(t, maxNoticesPerPeer, len(fx.gate.index))
+		assert.Equal(t, uint16(maxNoticesPerPeer), fx.gate.peerCounts[makePeerKey("peer-flooder")])
+		fx.gate.mu.Unlock()
+
+		// Another peer still receives its WriteDenied notice immediately.
+		fx.gate.NotifyWriteDenied(honestCtx, "space.honest")
+		require.Len(t, fx.streamPool.notices(), maxNoticesPerPeer+1)
+
+		// After cooldown expires, flooder's entries are evicted and its peerCounts entry is deleted.
+		fx.advance(11 * time.Second)
+		fx.gate.NotifyWriteDenied(honestCtx, "space.honest")
+		require.Len(t, fx.streamPool.notices(), maxNoticesPerPeer+2)
+
+		fx.gate.mu.Lock()
+		_, hasFlooder := fx.gate.peerCounts[makePeerKey("peer-flooder")]
+		assert.False(t, hasFlooder)
+		assert.Equal(t, uint16(1), fx.gate.peerCounts[makePeerKey("peer-honest")])
+		assert.Equal(t, 1, len(fx.gate.index))
+		fx.gate.mu.Unlock()
+	})
+
 	t.Run("full unexpired ring drops overflow without evicting active peers and reuses expired slots", func(t *testing.T) {
 		fx := newWriteGateFixture(t, writeDeniedRingCap, false)
 		victimCtx := peerProtoCtx("peer-victim", 14)
-		attackerCtx := peerProtoCtx("peer-attacker", 14)
 
 		// Victim triggers cooldown at t=0.
 		fx.gate.NotifyWriteDenied(victimCtx, "space.victim")
 		require.Len(t, fx.streamPool.notices(), 1)
 
-		// Attacker floods >4,096 distinct space IDs at t=1s while victim's cooldown is still active.
+		// Multiple attackers flood >4,096 distinct (peer, space) keys at t=1s while victim's cooldown is active.
 		fx.advance(time.Second)
-		for i := range writeDeniedRingCap + 2000 {
-			fx.gate.NotifyWriteDenied(attackerCtx, fmt.Sprintf("space.%d", i))
+		for p := range 40 {
+			attackerCtx := peerProtoCtx(fmt.Sprintf("peer-attacker-%d", p), 14)
+			for i := range 150 {
+				fx.gate.NotifyWriteDenied(attackerCtx, fmt.Sprintf("space.%d", i))
+			}
 		}
 		require.Len(t, fx.streamPool.notices(), writeDeniedRingCap)
 
@@ -379,23 +414,24 @@ func TestWriteGate_CooldownAndRingEviction(t *testing.T) {
 		assert.Equal(t, writeDeniedRingCap, walked)
 		fx.gate.mu.Unlock()
 
-		// Victim's cooldown was NOT evicted by the attacker's flood.
+		// Victim's cooldown was NOT evicted by the flood.
 		fx.advance(time.Second)
 		fx.gate.NotifyWriteDenied(victimCtx, "space.victim")
 		require.Len(t, fx.streamPool.notices(), writeDeniedRingCap)
 
-		// At t=10s victim expires (10s >= 10s) while attacker's 4,095 entries (9s < 10s) remain active.
+		// At t=10s victim expires (10s >= 10s) while attackers' 4,095 entries (9s < 10s) remain active.
 		fx.advance(8 * time.Second)
 		fx.gate.NotifyWriteDenied(peerProtoCtx("peer-other", 14), "space.other")
 		require.Len(t, fx.streamPool.notices(), writeDeniedRingCap+1)
 
-		// At t=12s attacker's entries expire and slots reuse cleanly without growing nodes slice.
+		// At t=12s attackers' entries expire and slots reuse cleanly without growing nodes slice.
 		fx.advance(2 * time.Second)
 		fx.gate.NotifyWriteDenied(victimCtx, "space.victim")
 		require.Len(t, fx.streamPool.notices(), writeDeniedRingCap+2)
 
 		fx.gate.mu.Lock()
 		assert.Equal(t, 2, len(fx.gate.index))
+		assert.Equal(t, 2, len(fx.gate.peerCounts))
 		assert.Equal(t, writeDeniedRingCap, len(fx.gate.nodes))
 		fx.gate.mu.Unlock()
 	})
@@ -409,12 +445,12 @@ func TestWriteGate_CooldownAndRingEviction(t *testing.T) {
 			return fx.now
 		}
 		var wg sync.WaitGroup
-		for worker := range 8 {
+		for worker := range 40 {
 			wg.Add(1)
 			go func(w int) {
 				defer wg.Done()
 				ctx := peerProtoCtx(fmt.Sprintf("peer-%d", w), 14)
-				for i := range 1000 {
+				for i := range 200 {
 					fx.gate.NotifyWriteDenied(ctx, fmt.Sprintf("space-%d-%d", w, i))
 				}
 			}(worker)
