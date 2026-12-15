@@ -3,6 +3,7 @@ package nodespace
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -18,6 +19,8 @@ import (
 	"github.com/anyproto/any-sync/nodeconf"
 	"go.uber.org/zap"
 )
+
+var errAccessDenied = errors.New("access denied")
 
 type rpcHandler struct {
 	s *service
@@ -62,7 +65,7 @@ func (r *rpcHandler) AclAddRecord(ctx context.Context, request *spacesyncproto.A
 		r.s.metric.RequestLog(ctx, "space.aclAddRecord",
 			metric.TotalDur(time.Since(st)),
 			metric.SpaceId(request.SpaceId),
-			zap.Error(err),
+			zap.Error(requestLogErr(err)),
 		)
 	}()
 	if request.SpaceId == "" {
@@ -203,7 +206,7 @@ func (r *rpcHandler) SpacePush(ctx context.Context, req *spacesyncproto.SpacePus
 		r.s.metric.RequestLog(ctx, "space.spacePush",
 			metric.TotalDur(time.Since(st)),
 			metric.SpaceId(spaceId),
-			zap.Error(err),
+			zap.Error(requestLogErr(err)),
 		)
 	}()
 	if req.Payload != nil {
@@ -329,4 +332,11 @@ func (r *rpcHandler) tryNodeHeadSync(req *spacesyncproto.HeadSyncRequest) (resp 
 
 func (r *rpcHandler) ObjectSyncStream(stream spacesyncproto.DRPCSpaceSync_ObjectSyncStreamStream) (err error) {
 	return r.s.streamPool.ReadStream(stream, 100)
+}
+
+func requestLogErr(err error) error {
+	if auth.IsGrantDenied(err) {
+		return errAccessDenied
+	}
+	return err
 }
