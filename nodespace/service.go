@@ -11,6 +11,7 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/config"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
@@ -63,6 +64,7 @@ type service struct {
 	nodeHead             nodehead.NodeHead
 	metric               metric.Metric
 	coordClient          coordinatorclient.CoordinatorClient
+	auth                 auth.AuthService
 	aclObserver          atomic.Pointer[func(spaceId string)]
 }
 
@@ -83,6 +85,7 @@ func (s *service) Init(a *app.App) (err error) {
 	)
 	s.metric = a.MustComponent(metric.CName).(metric.Metric)
 	s.coordClient = app.MustComponent[coordinatorclient.CoordinatorClient](a)
+	s.auth = a.MustComponent(auth.CName).(auth.AuthService)
 	return spacesyncproto.DRPCRegisterSpaceSync(a.MustComponent(server.CName).(server.DRPCServer), &rpcHandler{s})
 }
 

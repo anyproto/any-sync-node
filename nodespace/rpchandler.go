@@ -3,10 +3,14 @@ package nodespace
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
+	"github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
@@ -14,8 +18,9 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/nodeconf"
 	"go.uber.org/zap"
-	"golang.org/x/exp/slices"
 )
+
+var errAccessDenied = errors.New("access denied")
 
 type rpcHandler struct {
 	s *service
@@ -60,9 +65,19 @@ func (r *rpcHandler) AclAddRecord(ctx context.Context, request *spacesyncproto.A
 		r.s.metric.RequestLog(ctx, "space.aclAddRecord",
 			metric.TotalDur(time.Since(st)),
 			metric.SpaceId(request.SpaceId),
-			zap.Error(err),
+			zap.Error(requestLogErr(err)),
 		)
 	}()
+	if request.SpaceId == "" {
+		return nil, spacesyncproto.ErrUnexpected
+	}
+	if !r.s.auth.IsAllow(ctx, auth.Action{
+		SpaceId: request.SpaceId,
+		Op:      "aclAddRecord",
+		Perm:    authproto.Permission_SyncWrite,
+	}) {
+		return nil, auth.ErrGrantRequired
+	}
 	var record = &consensusproto.RawRecord{}
 	if err = record.UnmarshalVT(request.Payload); err != nil {
 		return
@@ -191,7 +206,7 @@ func (r *rpcHandler) SpacePush(ctx context.Context, req *spacesyncproto.SpacePus
 		r.s.metric.RequestLog(ctx, "space.spacePush",
 			metric.TotalDur(time.Since(st)),
 			metric.SpaceId(spaceId),
-			zap.Error(err),
+			zap.Error(requestLogErr(err)),
 		)
 	}()
 	if req.Payload != nil {
@@ -217,6 +232,13 @@ func (r *rpcHandler) SpacePush(ctx context.Context, req *spacesyncproto.SpacePus
 	peerId, err := peer.CtxPeerId(ctx)
 	if err != nil {
 		return
+	}
+	if !r.s.auth.IsAllow(ctx, auth.Action{
+		SpaceId: spaceId,
+		Op:      "spacePush",
+		Perm:    authproto.Permission_SyncWrite,
+	}) {
+		return nil, auth.ErrGrantRequired
 	}
 
 	if !slices.Contains(r.s.confService.NodeTypes(peerId), nodeconf.NodeTypeTree) {
@@ -310,4 +332,11 @@ func (r *rpcHandler) tryNodeHeadSync(req *spacesyncproto.HeadSyncRequest) (resp 
 
 func (r *rpcHandler) ObjectSyncStream(stream spacesyncproto.DRPCSpaceSync_ObjectSyncStreamStream) (err error) {
 	return r.s.streamPool.ReadStream(stream, 100)
+}
+
+func requestLogErr(err error) error {
+	if auth.IsGrantDenied(err) {
+		return errAccessDenied
+	}
+	return err
 }
