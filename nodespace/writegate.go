@@ -2,6 +2,8 @@ package nodespace
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"sync"
 	"time"
 
@@ -32,10 +34,7 @@ type WriteGate interface {
 	WriteDeniedNotifier
 }
 
-type noticeKey struct {
-	peerId  string
-	spaceId string
-}
+type noticeKey [sha256.Size]byte
 
 type noticeNode struct {
 	at   time.Time
@@ -56,6 +55,7 @@ type writeGate struct {
 	mu         sync.Mutex
 	head       int32
 	tail       int32
+	free       int32
 }
 
 func (g *writeGate) Init(a *app.App) error {
@@ -92,11 +92,15 @@ func (g *writeGate) NotifyWriteDenied(peerCtx context.Context, spaceId string) {
 	if g.peerProtoVersion(peerCtx, peerId) < writeDeniedMinProtoVersion {
 		return
 	}
-	if !g.allowNotice(peerId, spaceId) {
+	key := makeNoticeKey(peerId, spaceId)
+	at, ok := g.allowNotice(key)
+	if !ok {
 		return
 	}
 	msg := spacesyncproto.NewWriteDenied(spaceId, authproto.Permission_SyncWrite)
-	_ = g.streamPool.SendById(peerCtx, msg, peerId)
+	if err := g.streamPool.SendById(peerCtx, msg, peerId); err != nil {
+		g.releaseNotice(key, at)
+	}
 }
 
 func (g *writeGate) peerProtoVersion(peerCtx context.Context, peerId string) uint32 {
@@ -113,36 +117,65 @@ func (g *writeGate) peerProtoVersion(peerCtx context.Context, peerId string) uin
 	return 0
 }
 
-func (g *writeGate) allowNotice(peerId, spaceId string) bool {
-	now := g.now()
-	key := noticeKey{peerId: peerId, spaceId: spaceId}
-
+func (g *writeGate) allowNotice(key noticeKey) (time.Time, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	now := g.now()
+	g.evictExpired(now)
+
 	if slot, ok := g.index[key]; ok {
 		if now.Sub(g.nodes[slot].at) < g.cooldown {
-			return false
+			return time.Time{}, false
 		}
 		g.unlink(slot)
 		g.nodes[slot].at = now
 		g.pushTail(slot)
-		return true
+		return now, true
 	}
 
-	var slot int32
-	if len(g.nodes) < g.cap {
-		slot = int32(len(g.nodes))
-		g.nodes = append(g.nodes, noticeNode{at: now, key: key, prev: -1, next: -1})
-	} else {
-		slot = g.head
-		g.unlink(slot)
-		delete(g.index, g.nodes[slot].key)
-		g.nodes[slot] = noticeNode{at: now, key: key, prev: -1, next: -1}
+	if len(g.index) >= g.cap {
+		return time.Time{}, false
 	}
+
+	slot := g.allocSlot(key, now)
 	g.index[key] = slot
 	g.pushTail(slot)
-	return true
+	return now, true
+}
+
+func (g *writeGate) releaseNotice(key noticeKey, at time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if slot, ok := g.index[key]; ok && g.nodes[slot].at.Equal(at) {
+		g.freeSlot(slot)
+	}
+}
+
+func (g *writeGate) evictExpired(now time.Time) {
+	for g.head >= 0 && now.Sub(g.nodes[g.head].at) >= g.cooldown {
+		g.freeSlot(g.head)
+	}
+}
+
+func (g *writeGate) allocSlot(key noticeKey, now time.Time) int32 {
+	if g.free >= 0 {
+		slot := g.free
+		g.free = g.nodes[slot].next
+		g.nodes[slot] = noticeNode{at: now, key: key, prev: -1, next: -1}
+		return slot
+	}
+	slot := int32(len(g.nodes))
+	g.nodes = append(g.nodes, noticeNode{at: now, key: key, prev: -1, next: -1})
+	return slot
+}
+
+func (g *writeGate) freeSlot(slot int32) {
+	g.unlink(slot)
+	delete(g.index, g.nodes[slot].key)
+	g.nodes[slot] = noticeNode{prev: -1, next: g.free}
+	g.free = slot
 }
 
 func (g *writeGate) unlink(slot int32) {
@@ -188,5 +221,21 @@ func newWriteGate(ringCap int, cooldown time.Duration) *writeGate {
 		cap:      ringCap,
 		head:     -1,
 		tail:     -1,
+		free:     -1,
 	}
+}
+
+func makeNoticeKey(peerId, spaceId string) noticeKey {
+	total := 8 + len(peerId) + len(spaceId)
+	var stack [512]byte
+	var buf []byte
+	if total <= len(stack) {
+		buf = stack[:total]
+	} else {
+		buf = make([]byte, total)
+	}
+	binary.BigEndian.PutUint64(buf[:8], uint64(len(peerId)))
+	n := 8 + copy(buf[8:], peerId)
+	copy(buf[n:], spaceId)
+	return sha256.Sum256(buf)
 }

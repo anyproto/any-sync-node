@@ -3,6 +3,7 @@ package nodespace
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/auth"
@@ -17,8 +18,11 @@ import (
 	"storj.io/drpc"
 )
 
+const maxSpaceIdLen = 256
+
 var (
 	errUnexpectedMessage = errors.New("unexpected message")
+	errInvalidSpaceId    = errors.New("invalid space id")
 )
 
 // NewStreamOpener creates the inbound object-sync stream handler.
@@ -86,6 +90,10 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 			return s.streamPool.RemoveTagsCtx(peerCtx, msg.SpaceIds...)
 		}
 	}
+	if !isValidSpaceId(spaceId) {
+		objectmessages.FreeHeadUpdate(syncMsg)
+		return errInvalidSpaceId
+	}
 	if !s.auth.IsAllow(peerCtx, auth.Action{
 		SpaceId: spaceId,
 		Op:      "objectSyncStream",
@@ -106,4 +114,25 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 
 func (s *streamOpener) NewReadMessage() drpc.Message {
 	return &objectmessages.HeadUpdate{}
+}
+
+func isValidSpaceId(spaceId string) bool {
+	if len(spaceId) == 0 || len(spaceId) > maxSpaceIdLen {
+		return false
+	}
+	dot := strings.IndexByte(spaceId, '.')
+	if dot <= 0 || dot == len(spaceId)-1 {
+		return false
+	}
+	return isASCIIAlphaNum(spaceId[:dot]) && isASCIIAlphaNum(spaceId[dot+1:])
+}
+
+func isASCIIAlphaNum(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+			return false
+		}
+	}
+	return true
 }

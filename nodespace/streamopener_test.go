@@ -2,6 +2,7 @@ package nodespace
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -19,6 +20,8 @@ import (
 
 	"github.com/anyproto/any-sync-node/nodestorage"
 )
+
+const testStreamSpaceId = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi.1k2"
 
 type stubSpaceGetter struct {
 	getFn func(ctx context.Context, id string) (NodeSpace, error)
@@ -103,7 +106,7 @@ func TestStreamOpener_HandleMessage(t *testing.T) {
 
 		raw := objectmessages.NewMessage()
 		raw.WriteDenied = &spacesyncproto.WriteDenied{
-			SpaceId: testSpaceId,
+			SpaceId: testStreamSpaceId,
 			Perm:    authproto.Permission_SyncWrite,
 		}
 		raw.Payload = []byte("ignored")
@@ -145,17 +148,51 @@ func TestStreamOpener_HandleMessage(t *testing.T) {
 		assert.Empty(t, fx.streamPool.notices())
 	})
 
+	t.Run("malformed or oversized spaceId closes stream before IsAllow and NotifyWriteDenied", func(t *testing.T) {
+		fx := newStreamOpenerFixture(t)
+		ctx := peerProtoCtx(testClientPeerId, 14)
+
+		badIds := []string{
+			strings.Repeat("a", 1<<20) + ".1",
+			strings.Repeat("a", maxSpaceIdLen-1) + ".1",
+			"spaceId",
+			".1",
+			"space.",
+			".",
+			"..",
+			"../space.1",
+			"a.b.c",
+			"space/1.a",
+			`space\1.a`,
+			"space .1",
+			"space.1\n",
+			"space.1\x00",
+			"space.1-bad",
+		}
+		for _, bad := range badIds {
+			hu := newHeadUpdateMsg(t, bad, []byte("head-update"))
+			err := fx.opener.HandleMessage(ctx, testClientPeerId, hu)
+			require.ErrorIs(t, err, errInvalidSpaceId)
+			assert.Nil(t, hu.Bytes)
+		}
+		assert.Zero(t, fx.spaceGetter.calls.Load())
+		assert.Empty(t, fx.streamPool.notices())
+		fx.writeGate.mu.Lock()
+		assert.Empty(t, fx.writeGate.index)
+		fx.writeGate.mu.Unlock()
+	})
+
 	t.Run("denied HeadUpdate drops frame with nil error before GetSpace and notifies peer", func(t *testing.T) {
 		fx := newStreamOpenerFixture(t)
 		ctx := peerProtoCtx(testClientPeerId, 14)
 
 		fx.mockAuth.EXPECT().IsAllow(ctx, auth.Action{
-			SpaceId: testSpaceId,
+			SpaceId: testStreamSpaceId,
 			Op:      "objectSyncStream",
 			Perm:    authproto.Permission_SyncWrite,
 		}).Return(false)
 
-		hu := newHeadUpdateMsg(t, testSpaceId, []byte("head-update"))
+		hu := newHeadUpdateMsg(t, testStreamSpaceId, []byte("head-update"))
 		err := fx.opener.HandleMessage(ctx, testClientPeerId, hu)
 		require.NoError(t, err)
 		assert.Zero(t, fx.spaceGetter.calls.Load())
@@ -165,7 +202,7 @@ func TestStreamOpener_HandleMessage(t *testing.T) {
 		require.Len(t, notices, 1)
 		assert.Equal(t, []string{testClientPeerId}, notices[0].peerIds)
 		require.NotNil(t, notices[0].msg.GetWriteDenied())
-		assert.Equal(t, testSpaceId, notices[0].msg.GetWriteDenied().GetSpaceId())
+		assert.Equal(t, testStreamSpaceId, notices[0].msg.GetWriteDenied().GetSpaceId())
 		assert.Equal(t, authproto.Permission_SyncWrite, notices[0].msg.GetWriteDenied().GetPerm())
 	})
 
@@ -174,22 +211,25 @@ func TestStreamOpener_HandleMessage(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		ctx := peerProtoCtx(testClientPeerId, 14)
 
-		mockSpace := mock_commonspace.NewMockSpace(ctrl)
-		fx.spaceGetter.getFn = func(_ context.Context, id string) (NodeSpace, error) {
-			assert.Equal(t, testSpaceId, id)
-			return mockSpace, nil
+		maxValidSpaceId := strings.Repeat("a", maxSpaceIdLen-2) + ".1"
+		for _, validId := range []string{testStreamSpaceId, "space.1", maxValidSpaceId} {
+			mockSpace := mock_commonspace.NewMockSpace(ctrl)
+			fx.spaceGetter.getFn = func(_ context.Context, id string) (NodeSpace, error) {
+				assert.Equal(t, validId, id)
+				return mockSpace, nil
+			}
+
+			hu := newHeadUpdateMsg(t, validId, []byte("head-update"))
+			fx.mockAuth.EXPECT().IsAllow(ctx, auth.Action{
+				SpaceId: validId,
+				Op:      "objectSyncStream",
+				Perm:    authproto.Permission_SyncWrite,
+			}).Return(true)
+			mockSpace.EXPECT().HandleMessage(ctx, hu).Return(nil)
+
+			require.NoError(t, fx.opener.HandleMessage(ctx, testClientPeerId, hu))
 		}
-
-		hu := newHeadUpdateMsg(t, testSpaceId, []byte("head-update"))
-		fx.mockAuth.EXPECT().IsAllow(ctx, auth.Action{
-			SpaceId: testSpaceId,
-			Op:      "objectSyncStream",
-			Perm:    authproto.Permission_SyncWrite,
-		}).Return(true)
-		mockSpace.EXPECT().HandleMessage(ctx, hu).Return(nil)
-
-		require.NoError(t, fx.opener.HandleMessage(ctx, testClientPeerId, hu))
-		assert.Equal(t, int32(1), fx.spaceGetter.calls.Load())
+		assert.Equal(t, int32(3), fx.spaceGetter.calls.Load())
 		assert.Empty(t, fx.streamPool.notices())
 	})
 }
