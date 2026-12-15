@@ -1,23 +1,31 @@
 package nodespace
 
 import (
+	"context"
 	"errors"
+	"strings"
 
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/streampool"
 	"github.com/anyproto/any-sync/net/streampool/streamhandler"
 	"go.uber.org/zap"
-	"golang.org/x/net/context"
 	"storj.io/drpc"
 )
 
+const maxSpaceIdLen = 256
+
 var (
 	errUnexpectedMessage = errors.New("unexpected message")
+	errInvalidSpaceId    = errors.New("invalid space id")
 )
 
+// NewStreamOpener creates the inbound object-sync stream handler.
 func NewStreamOpener() streamhandler.StreamHandler {
 	return &streamOpener{}
 }
@@ -25,11 +33,15 @@ func NewStreamOpener() streamhandler.StreamHandler {
 type streamOpener struct {
 	streamPool  streampool.StreamPool
 	spaceGetter Service
+	auth        auth.AuthService
+	notifier    WriteDeniedNotifier
 }
 
 func (s *streamOpener) Init(a *app.App) (err error) {
 	s.streamPool = a.MustComponent(streampool.CName).(streampool.StreamPool)
 	s.spaceGetter = a.MustComponent(CName).(Service)
+	s.auth = a.MustComponent(auth.CName).(auth.AuthService)
+	s.notifier, _ = a.Component(syncdeps.CNameWriteGate).(WriteDeniedNotifier)
 	return
 }
 
@@ -59,9 +71,16 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 		err = errUnexpectedMessage
 		return
 	}
-	if syncMsg.SpaceId() == "" {
+	if syncMsg.WriteDenied() != nil {
+		objectmessages.FreeHeadUpdate(syncMsg)
+		return nil
+	}
+	spaceId := syncMsg.SpaceId()
+	if spaceId == "" {
 		var msg = &spacesyncproto.SpaceSubscription{}
-		if err = msg.UnmarshalVT(syncMsg.Bytes); err != nil {
+		err = msg.UnmarshalVT(syncMsg.Bytes)
+		objectmessages.FreeHeadUpdate(syncMsg)
+		if err != nil {
 			return
 		}
 		log.InfoCtx(peerCtx, "got subscription message", zap.Strings("spaceIds", msg.SpaceIds))
@@ -71,8 +90,24 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 			return s.streamPool.RemoveTagsCtx(peerCtx, msg.SpaceIds...)
 		}
 	}
-	sp, err := s.spaceGetter.GetSpace(peerCtx, syncMsg.SpaceId())
+	if !isValidSpaceId(spaceId) {
+		objectmessages.FreeHeadUpdate(syncMsg)
+		return errInvalidSpaceId
+	}
+	if !s.auth.IsAllow(peerCtx, auth.Action{
+		SpaceId: spaceId,
+		Op:      "objectSyncStream",
+		Perm:    authproto.Permission_SyncWrite,
+	}) {
+		if s.notifier != nil {
+			s.notifier.NotifyWriteDenied(peerCtx, spaceId)
+		}
+		objectmessages.FreeHeadUpdate(syncMsg)
+		return nil
+	}
+	sp, err := s.spaceGetter.GetSpace(peerCtx, spaceId)
 	if err != nil {
+		objectmessages.FreeHeadUpdate(syncMsg)
 		return
 	}
 	return sp.HandleMessage(peerCtx, syncMsg)
@@ -80,4 +115,25 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 
 func (s *streamOpener) NewReadMessage() drpc.Message {
 	return &objectmessages.HeadUpdate{}
+}
+
+func isValidSpaceId(spaceId string) bool {
+	if len(spaceId) == 0 || len(spaceId) > maxSpaceIdLen {
+		return false
+	}
+	dot := strings.IndexByte(spaceId, '.')
+	if dot <= 0 || dot == len(spaceId)-1 {
+		return false
+	}
+	return isASCIIAlphaNum(spaceId[:dot]) && isASCIIAlphaNum(spaceId[dot+1:])
+}
+
+func isASCIIAlphaNum(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+			return false
+		}
+	}
+	return true
 }

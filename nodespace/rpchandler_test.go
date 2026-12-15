@@ -1,33 +1,51 @@
 package nodespace
 
 import (
+	"bytes"
 	"context"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	anystore "github.com/anyproto/any-store"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/auth/mock_auth"
 	"github.com/anyproto/any-sync/commonspace/mock_commonspace"
+	"github.com/anyproto/any-sync/commonspace/object/accountdata"
+	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
+	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl"
+	"github.com/anyproto/any-sync/commonspace/object/keyvalue"
+	"github.com/anyproto/any-sync/commonspace/object/keyvalue/keyvaluestorage"
+	"github.com/anyproto/any-sync/commonspace/object/keyvalue/keyvaluestorage/innerstorage"
+	"github.com/anyproto/any-sync/commonspace/object/keyvalue/kvinterfaces"
+	"github.com/anyproto/any-sync/commonspace/spacepayloads"
+	"github.com/anyproto/any-sync/commonspace/spacestate"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	commonsync "github.com/anyproto/any-sync/commonspace/sync"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient/mock_coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
+	"github.com/anyproto/any-sync/testutil/accounttest"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync-node/nodestorage/mock_nodestorage"
 )
@@ -179,6 +197,113 @@ func (fx *rpcHandlerFixture) deniedCount(t *testing.T, op, reason string, enforc
 		}
 	}
 	return 0
+}
+
+type noopSyncService struct{}
+
+func (noopSyncService) Init(*app.App) error                                       { return nil }
+func (noopSyncService) Name() string                                              { return commonsync.CName }
+func (noopSyncService) BroadcastMessage(context.Context, drpc.Message) error      { return nil }
+func (noopSyncService) HandleMessage(context.Context, drpc.Message) error         { return nil }
+func (noopSyncService) QueueRequest(context.Context, syncdeps.Request) error      { return nil }
+func (noopSyncService) CloseReceiveQueue(string) error                            { return nil }
+func (noopSyncService) HandleStreamRequest(context.Context, syncdeps.Request, drpc.Stream) error {
+	return nil
+}
+func (noopSyncService) SendRequest(context.Context, syncdeps.Request, syncdeps.ResponseCollector) error {
+	return nil
+}
+
+type storeElementsFixture struct {
+	serverKV   kvinterfaces.KeyValueService
+	clientKV   kvinterfaces.KeyValueService
+	mockAuth   *mock_auth.MockAuthService
+	streamPool *recordingStreamPool
+	testServer *rpctest.TestServer
+	clientKeys *accountdata.AccountKeys
+	serverKeys *accountdata.AccountKeys
+	spaceId    string
+}
+
+func (fx *storeElementsFixture) putServer(t *testing.T, key, val string) string {
+	t.Helper()
+	require.NoError(t, fx.serverKV.DefaultStore().Set(context.Background(), key, []byte(val)))
+	var keyPeerId string
+	err := fx.serverKV.DefaultStore().InnerStorage().IteratePrefix(context.Background(), key, func(kv innerstorage.KeyValue) error {
+		if kv.Key == key {
+			keyPeerId = kv.KeyPeerId
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, keyPeerId)
+	return keyPeerId
+}
+
+func (fx *storeElementsFixture) buildClientUpload(t *testing.T, key, val string) *spacesyncproto.StoreKeyValue {
+	t.Helper()
+	require.NoError(t, fx.clientKV.DefaultStore().Set(context.Background(), key, []byte(val)))
+	var protoKV *spacesyncproto.StoreKeyValue
+	err := fx.clientKV.DefaultStore().InnerStorage().IteratePrefix(context.Background(), key, func(kv innerstorage.KeyValue) error {
+		if kv.Key == key {
+			protoKV = kv.Proto()
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.NotNil(t, protoKV)
+	return protoKV
+}
+
+func (fx *storeElementsFixture) serverHasValue(t *testing.T, key, val string) bool {
+	t.Helper()
+	var found bool
+	err := fx.serverKV.DefaultStore().GetAll(context.Background(), key, func(decryptor keyvaluestorage.Decryptor, values []innerstorage.KeyValue) error {
+		for _, v := range values {
+			decrypted, err := decryptor(v)
+			require.NoError(t, err)
+			if bytes.Equal(decrypted, []byte(val)) {
+				found = true
+			}
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	return found
+}
+
+func (fx *storeElementsFixture) openClientStream(t *testing.T) spacesyncproto.DRPCSpaceSync_StoreElementsClient {
+	t.Helper()
+	clientId, err := fx.clientKeys.SignKey.GetPublic().Marshall()
+	require.NoError(t, err)
+	serverId, err := fx.serverKeys.SignKey.GetPublic().Marshall()
+	require.NoError(t, err)
+
+	mcAtServer, mcAtClient := rpctest.MultiConnPairWithClientServerIdentity(
+		fx.clientKeys.PeerId,
+		fx.serverKeys.PeerId,
+		clientId,
+		serverId,
+	)
+	clientTestServer := rpctest.NewTestServer()
+	srvPeer, err := peer.NewPeer(mcAtServer, fx.testServer)
+	require.NoError(t, err)
+	cliPeer, err := peer.NewPeer(mcAtClient, clientTestServer)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = cliPeer.Close()
+		_ = srvPeer.Close()
+	})
+
+	conn, err := cliPeer.AcquireDrpcConn(context.Background())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		cliPeer.ReleaseDrpcConn(context.Background(), conn)
+	})
+
+	stream, err := spacesyncproto.NewDRPCSpaceSyncClient(conn).StoreElements(context.Background())
+	require.NoError(t, err)
+	return stream
 }
 
 func newRpcHandlerFixture(t *testing.T, authSvc auth.AuthService, authConf auth.Config) *rpcHandlerFixture {
@@ -504,4 +629,211 @@ func TestRpcHandler_RequestLogPrivacy(t *testing.T) {
 	assert.Equal(t, testSpaceId, entry.fields["spaceId"])
 	_, hasErr := entry.fields["error"]
 	assert.False(t, hasErr)
+}
+
+func newTestKVService(t *testing.T, parent *app.App, keys *accountdata.AccountKeys, createPayload spacestorage.SpaceStorageCreatePayload) kvinterfaces.KeyValueService {
+	t.Helper()
+	ctx := context.Background()
+	storePath := filepath.Join(t.TempDir(), "kv.db")
+	anyStore, err := anystore.Open(ctx, storePath, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = anyStore.Close() })
+
+	st, err := spacestorage.Create(ctx, anyStore, createPayload)
+	require.NoError(t, err)
+
+	var spaceApp *app.App
+	if parent != nil {
+		spaceApp = parent.ChildApp()
+	} else {
+		spaceApp = new(app.App)
+	}
+	kv := keyvalue.New()
+	spaceApp.Register(&spacestate.SpaceState{
+		SpaceId:       st.Id(),
+		SpaceIsClosed: &atomic.Bool{},
+		TreesUsed:     &atomic.Int32{},
+	}).
+		Register(accounttest.NewWithAcc(keys)).
+		Register(st).
+		Register(keyvaluestorage.NoOpIndexer{}).
+		Register(noopSyncService{}).
+		Register(syncacl.New(recordverifier.NewValidateFull())).
+		Register(kv)
+
+	require.NoError(t, spaceApp.Start(ctx))
+	t.Cleanup(func() {
+		require.NoError(t, spaceApp.Close(ctx))
+	})
+	return kv
+}
+
+func newStoreElementsFixture(t *testing.T) *storeElementsFixture {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+
+	clientKeys, err := accountdata.NewRandom()
+	require.NoError(t, err)
+	serverKeys, err := accountdata.NewRandom()
+	require.NoError(t, err)
+	serverKeys.SignKey = clientKeys.SignKey
+
+	masterKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	metaKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	createPayload, err := spacepayloads.StoragePayloadForSpaceCreate(spacepayloads.SpaceCreatePayload{
+		SigningKey:     clientKeys.SignKey,
+		SpaceType:      "space",
+		ReplicationKey: 10,
+		MasterKey:      masterKey,
+		ReadKey:        crypto.NewAES(),
+		MetadataKey:    metaKey,
+		Metadata:       []byte("account"),
+	})
+	require.NoError(t, err)
+
+	mockAuth := mock_auth.NewMockAuthService(ctrl)
+	mockAuth.EXPECT().Name().Return(auth.CName).AnyTimes()
+	mockAuth.EXPECT().Init(gomock.Any()).Return(nil).AnyTimes()
+
+	sp := &recordingStreamPool{}
+	wg := NewWriteGate()
+	rootApp := new(app.App)
+	rootApp.Register(mockAuth).Register(sp).Register(wg)
+	require.NoError(t, wg.Init(rootApp))
+
+	serverKV := newTestKVService(t, rootApp, serverKeys, createPayload)
+	clientKV := newTestKVService(t, nil, clientKeys, createPayload)
+	spaceId := createPayload.SpaceHeaderWithId.Id
+
+	mockSpace := mock_commonspace.NewMockSpace(ctrl)
+	mockSpace.EXPECT().KeyValue().Return(serverKV).AnyTimes()
+	mockSpace.EXPECT().Close().Return(nil).AnyTimes()
+	mockSpace.EXPECT().TryClose(gomock.Any()).Return(false, nil).AnyTimes()
+
+	indexStorage := mock_nodestorage.NewMockIndexStorage(ctrl)
+	indexStorage.EXPECT().UpdateLastAccess(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	nodeStorage := mock_nodestorage.NewMockNodeStorage(ctrl)
+	nodeStorage.EXPECT().IndexStorage().Return(indexStorage).AnyTimes()
+
+	spaceCache := ocache.New(func(context.Context, string) (ocache.Object, error) {
+		return mockSpace, nil
+	})
+	t.Cleanup(func() {
+		require.NoError(t, spaceCache.Close())
+	})
+
+	ts := rpctest.NewTestServer()
+	svc := &service{
+		spaceCache:           spaceCache,
+		spaceStorageProvider: nodeStorage,
+		auth:                 mockAuth,
+	}
+	require.NoError(t, spacesyncproto.DRPCRegisterSpaceSync(ts, &rpcHandler{s: svc}))
+
+	return &storeElementsFixture{
+		serverKV:   serverKV,
+		clientKV:   clientKV,
+		mockAuth:   mockAuth,
+		streamPool: sp,
+		testServer: ts,
+		clientKeys: clientKeys,
+		serverKeys: serverKeys,
+		spaceId:    spaceId,
+	}
+}
+
+func recvStoreElementsAll(t *testing.T, stream spacesyncproto.DRPCSpaceSync_StoreElementsClient) []*spacesyncproto.StoreKeyValue {
+	t.Helper()
+	var received []*spacesyncproto.StoreKeyValue
+	for {
+		msg, err := stream.Recv()
+		require.NoError(t, err)
+		if msg.KeyPeerId == "" {
+			return received
+		}
+		received = append(received, msg)
+	}
+}
+
+func TestRpcHandler_StoreElements(t *testing.T) {
+	t.Run("pure download makes zero IsAllow calls", func(t *testing.T) {
+		fx := newStoreElementsFixture(t)
+		serverKeyId := fx.putServer(t, "srv-k1", "srv-v1")
+
+		stream := fx.openClientStream(t)
+		require.NoError(t, stream.Send(&spacesyncproto.StoreKeyValue{SpaceId: fx.spaceId}))
+		require.NoError(t, stream.Send(&spacesyncproto.StoreKeyValue{KeyPeerId: serverKeyId}))
+		require.NoError(t, stream.Send(&spacesyncproto.StoreKeyValue{}))
+
+		got := recvStoreElementsAll(t, stream)
+		require.NoError(t, stream.CloseSend())
+		require.Len(t, got, 1)
+		assert.Equal(t, serverKeyId, got[0].KeyPeerId)
+		assert.NotEmpty(t, got[0].Value)
+		assert.Empty(t, fx.streamPool.notices())
+	})
+
+	t.Run("denied mixed upload and download drops uploaded values and streams requested values", func(t *testing.T) {
+		fx := newStoreElementsFixture(t)
+		serverKeyId := fx.putServer(t, "srv-k2", "srv-v2")
+		uploadKV := fx.buildClientUpload(t, "cli-denied", "val-denied")
+
+		fx.mockAuth.EXPECT().IsAllow(gomock.Any(), auth.Action{
+			SpaceId: fx.spaceId,
+			Op:      syncdeps.WriteStoreElements,
+			Perm:    authproto.Permission_SyncWrite,
+		}).Return(false).Times(1)
+
+		stream := fx.openClientStream(t)
+		require.NoError(t, stream.Send(&spacesyncproto.StoreKeyValue{SpaceId: fx.spaceId}))
+		require.NoError(t, stream.Send(uploadKV))
+		require.NoError(t, stream.Send(&spacesyncproto.StoreKeyValue{KeyPeerId: serverKeyId}))
+		require.NoError(t, stream.Send(&spacesyncproto.StoreKeyValue{}))
+
+		got := recvStoreElementsAll(t, stream)
+		require.NoError(t, stream.CloseSend())
+		require.Len(t, got, 1)
+		assert.Equal(t, serverKeyId, got[0].KeyPeerId)
+		assert.NotEmpty(t, got[0].Value)
+
+		// Wait briefly for server handler post-terminator cleanup before checking server state & notices.
+		require.Eventually(t, func() bool {
+			return len(fx.streamPool.notices()) == 1
+		}, time.Second, 5*time.Millisecond)
+
+		assert.False(t, fx.serverHasValue(t, "cli-denied", "val-denied"))
+		notices := fx.streamPool.notices()
+		require.Len(t, notices, 1)
+		assert.Equal(t, []string{fx.clientKeys.PeerId}, notices[0].peerIds)
+		require.NotNil(t, notices[0].msg.GetWriteDenied())
+		assert.Equal(t, fx.spaceId, notices[0].msg.GetWriteDenied().GetSpaceId())
+		assert.Equal(t, authproto.Permission_SyncWrite, notices[0].msg.GetWriteDenied().GetPerm())
+	})
+
+	t.Run("allowed upload persists values without WriteDenied notice", func(t *testing.T) {
+		fx := newStoreElementsFixture(t)
+		uploadKV := fx.buildClientUpload(t, "cli-allowed", "val-allowed")
+
+		fx.mockAuth.EXPECT().IsAllow(gomock.Any(), auth.Action{
+			SpaceId: fx.spaceId,
+			Op:      syncdeps.WriteStoreElements,
+			Perm:    authproto.Permission_SyncWrite,
+		}).Return(true).Times(1)
+
+		stream := fx.openClientStream(t)
+		require.NoError(t, stream.Send(&spacesyncproto.StoreKeyValue{SpaceId: fx.spaceId}))
+		require.NoError(t, stream.Send(uploadKV))
+		require.NoError(t, stream.Send(&spacesyncproto.StoreKeyValue{}))
+
+		got := recvStoreElementsAll(t, stream)
+		require.NoError(t, stream.CloseSend())
+		assert.Empty(t, got)
+
+		require.Eventually(t, func() bool {
+			return fx.serverHasValue(t, "cli-allowed", "val-allowed")
+		}, time.Second, 5*time.Millisecond)
+		assert.Empty(t, fx.streamPool.notices())
+	})
 }
