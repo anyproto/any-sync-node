@@ -5,6 +5,7 @@ import (
 	"context"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -42,6 +43,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync-node/nodestorage/mock_nodestorage"
@@ -61,11 +64,45 @@ func (c rpcStubConfig) Name() string             { return "config" }
 func (c rpcStubConfig) GetMetric() metric.Config { return metric.Config{} }
 func (c rpcStubConfig) GetAuth() auth.Config     { return c.auth }
 
+type requestLogEntry struct {
+	fields map[string]any
+	rpc    string
+}
+
+type recordingMetric struct {
+	metric.Metric
+	entries []requestLogEntry
+	mu      sync.Mutex
+}
+
+func (m *recordingMetric) RequestLog(ctx context.Context, rpc string, fields ...zap.Field) {
+	enc := zapcore.NewMapObjectEncoder()
+	for _, f := range fields {
+		f.AddTo(enc)
+	}
+	m.mu.Lock()
+	m.entries = append(m.entries, requestLogEntry{
+		rpc:    rpc,
+		fields: enc.Fields,
+	})
+	m.mu.Unlock()
+	m.Metric.RequestLog(ctx, rpc, fields...)
+}
+
+func (m *recordingMetric) lastEntry() (requestLogEntry, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.entries) == 0 {
+		return requestLogEntry{}, false
+	}
+	return m.entries[len(m.entries)-1], true
+}
+
 type rpcHandlerFixture struct {
 	handler           *rpcHandler
 	coordClient       *mock_coordinatorclient.MockCoordinatorClient
 	confService       *mock_nodeconf.MockService
-	metric            metric.Metric
+	metric            *recordingMetric
 	networkKey        crypto.PrivKey
 	accountKey        crypto.PrivKey
 	spaceLoads        atomic.Int32
@@ -299,11 +336,12 @@ func newRpcHandlerFixture(t *testing.T, authSvc auth.AuthService, authConf auth.
 	}).AnyTimes()
 
 	a := new(app.App)
-	m := metric.New()
+	baseMetric := metric.New()
+	m := &recordingMetric{Metric: baseMetric}
 	a.Register(rpcStubConfig{auth: authConf}).
 		Register(confService).
-		Register(m)
-	require.NoError(t, m.Init(a))
+		Register(baseMetric)
+	require.NoError(t, baseMetric.Init(a))
 
 	if authSvc == nil {
 		authSvc = auth.New()
@@ -553,6 +591,44 @@ func TestRpcHandler_AclAddRecord(t *testing.T) {
 		require.NotNil(t, resp)
 		assert.Equal(t, "rec-2", resp.RecordId)
 	})
+}
+
+func TestRpcHandler_RequestLogPrivacy(t *testing.T) {
+	fx := newRpcHandlerFixture(t, nil, auth.Config{Enforced: true})
+
+	_, err := fx.handler.SpacePush(fx.clientCtx(t, nil), spacePushReq(testSpaceId, nil))
+	require.ErrorIs(t, err, auth.ErrGrantRequired)
+	entry, ok := fx.metric.lastEntry()
+	require.True(t, ok)
+	assert.Equal(t, "space.spacePush", entry.rpc)
+	assert.Equal(t, errAccessDenied.Error(), entry.fields["error"])
+	assert.NotContains(t, entry.fields["error"], auth.ErrGrantRequired.Error())
+	assert.Equal(t, testSpaceId, entry.fields["spaceId"])
+
+	_, err = fx.handler.AclAddRecord(fx.clientCtx(t, nil), &spacesyncproto.AclAddRecordRequest{
+		SpaceId: testSpaceId,
+		Payload: []byte("raw"),
+	})
+	require.ErrorIs(t, err, auth.ErrGrantRequired)
+	entry, ok = fx.metric.lastEntry()
+	require.True(t, ok)
+	assert.Equal(t, "space.aclAddRecord", entry.rpc)
+	assert.Equal(t, errAccessDenied.Error(), entry.fields["error"])
+	assert.NotContains(t, entry.fields["error"], auth.ErrGrantRequired.Error())
+	assert.Equal(t, testSpaceId, entry.fields["spaceId"])
+
+	receipt := fx.issueSyncReceipt(t, testSpaceId, authproto.Permission_SyncWrite)
+	_, err = fx.handler.SpacePush(
+		fx.clientCtx(t, receipt),
+		spacePushReq(testSpaceId, fx.spaceCredential(t, testSpaceId)),
+	)
+	require.NoError(t, err)
+	entry, ok = fx.metric.lastEntry()
+	require.True(t, ok)
+	assert.Equal(t, "space.spacePush", entry.rpc)
+	assert.Equal(t, testSpaceId, entry.fields["spaceId"])
+	_, hasErr := entry.fields["error"]
+	assert.False(t, hasErr)
 }
 
 func newTestKVService(t *testing.T, parent *app.App, keys *accountdata.AccountKeys, createPayload spacestorage.SpaceStorageCreatePayload) kvinterfaces.KeyValueService {
