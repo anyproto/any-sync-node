@@ -11,8 +11,10 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -385,6 +387,139 @@ func TestStorageService_TryLockAndOpenDb(t *testing.T) {
 		runtime.Gosched()
 		close(release)
 		wg.Wait()
+	})
+}
+
+// stepCtx cancels itself on the cancelAt-th call of Done, so a call can be
+// cancelled at each of its looks at the ctx, without timing. With cancelAt 0 it
+// only counts them.
+type stepCtx struct {
+	context.Context
+	cancel   context.CancelFunc
+	cancelAt int
+	steps    int
+}
+
+func newStepCtx(cancelAt int) *stepCtx {
+	c := &stepCtx{cancelAt: cancelAt}
+	c.Context, c.cancel = context.WithCancel(ctx)
+	return c
+}
+
+func (c *stepCtx) Done() <-chan struct{} {
+	if c.steps++; c.steps == c.cancelAt {
+		c.cancel()
+	}
+	return c.Context.Done()
+}
+
+// breakCollectionList overwrites the pages of any-store's list of collections:
+// the db still opens, but reading the list fails.
+func breakCollectionList(t *testing.T, dbPath string) {
+	t.Helper()
+	conn, err := sqlite.OpenConn(dbPath, sqlite.OpenReadWrite)
+	require.NoError(t, err)
+	var offsets []int64
+	err = sqlitex.ExecuteTransient(conn,
+		"SELECT (rootpage-1)*page_size FROM sqlite_master, pragma_page_size WHERE tbl_name = '_system_collections'",
+		&sqlitex.ExecOptions{ResultFunc: func(stmt *sqlite.Stmt) error {
+			offsets = append(offsets, stmt.ColumnInt64(0))
+			return nil
+		}})
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	require.NotEmpty(t, offsets)
+
+	file, err := os.OpenFile(dbPath, os.O_WRONLY, 0)
+	require.NoError(t, err)
+	for _, offset := range offsets {
+		_, err = file.WriteAt([]byte("not a b-tree page"), offset)
+		require.NoError(t, err)
+	}
+	require.NoError(t, file.Close())
+}
+
+// isOpen reports whether the process has the file open, even if it is removed.
+func isOpen(t *testing.T, file os.FileInfo) bool {
+	t.Helper()
+	want := file.Sys().(*syscall.Stat_t)
+	dir, err := os.Open("/dev/fd")
+	require.NoError(t, err)
+	defer dir.Close()
+	// names only: os.ReadDir also stats the entries and can fail on macOS (go.dev/issue/80143)
+	fds, err := dir.Readdirnames(-1)
+	require.NoError(t, err)
+	return slices.ContainsFunc(fds, func(name string) bool {
+		fd, err := strconv.Atoi(name)
+		require.NoError(t, err)
+		var got syscall.Stat_t
+		return syscall.Fstat(fd, &got) == nil && got.Dev == want.Dev && got.Ino == want.Ino
+	})
+}
+
+func TestStorageService_loadFunc(t *testing.T) {
+	newClosedStore := func(t *testing.T, ss *storageService) (spaceId string, file os.FileInfo) {
+		store, err := ss.CreateSpaceStorage(ctx, NewStorageCreatePayload(t))
+		require.NoError(t, err)
+		require.NoError(t, ss.ForceRemove(store.Id()))
+		file, err = os.Stat(filepath.Join(ss.StoreDir(store.Id()), "store.db"))
+		require.NoError(t, err)
+		return store.Id(), file
+	}
+
+	t.Run("a cancelled load keeps the store", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		spaceId, file := newClosedStore(t, ss)
+
+		// loadFunc is called directly: ocache derives its own ctx from the caller's
+		uncancelled := newStepCtx(0)
+		defer uncancelled.cancel()
+		cont, err := ss.loadFunc(uncancelled, spaceId)
+		require.NoError(t, err)
+		require.True(t, isOpen(t, file))
+		require.NoError(t, cont.Close())
+		require.NotZero(t, uncancelled.steps)
+
+		for step := 1; step <= uncancelled.steps; step++ {
+			_, err = ss.loadFunc(newStepCtx(step), spaceId)
+			require.Error(t, err, "step %d", step)
+			assert.NotErrorIs(t, err, spacestorage.ErrSpaceStorageMissing, "step %d", step)
+			assert.False(t, isOpen(t, file), "step %d: the db is left open", step)
+			require.True(t, ss.SpaceExists(spaceId), "step %d of %d: the store is gone", step, uncancelled.steps)
+		}
+
+		reopened, err := ss.WaitSpaceStorage(ctx, spaceId)
+		require.NoError(t, err)
+		require.NoError(t, reopened.Close(ctx))
+	})
+	t.Run("a store with an unreadable list of collections is kept", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		spaceId, file := newClosedStore(t, ss)
+		breakCollectionList(t, filepath.Join(ss.StoreDir(spaceId), "store.db"))
+		db, err := ss.openDb(ctx, spaceId)
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+
+		_, err = ss.WaitSpaceStorage(ctx, spaceId)
+		assert.Equal(t, sqlite.ResultCorrupt, sqlite.ErrCode(err), "got: %v", err)
+		assert.True(t, ss.SpaceExists(spaceId))
+		assert.False(t, isOpen(t, file))
+	})
+	t.Run("a store without collections is removed", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		db, err := ss.createDb(ctx, "spaceId")
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+		file, err := os.Stat(filepath.Join(ss.StoreDir("spaceId"), "store.db"))
+		require.NoError(t, err)
+
+		_, err = ss.WaitSpaceStorage(ctx, "spaceId")
+		require.ErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
+		assert.NoDirExists(t, ss.StoreDir("spaceId"))
+		assert.False(t, isOpen(t, file))
 	})
 }
 

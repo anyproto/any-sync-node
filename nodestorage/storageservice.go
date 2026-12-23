@@ -325,7 +325,13 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 		return nil, err
 	}
 	collNames, err := db.GetCollectionNames(ctx)
+	if err != nil {
+		// a failed read doesn't mean the store is empty: the ctx may just be cancelled
+		_ = db.Close()
+		return nil, err
+	}
 	if len(collNames) == 0 {
+		_ = db.Close()
 		_ = os.RemoveAll(s.StoreDir(id))
 		return nil, spacestorage.ErrSpaceStorageMissing
 	}
