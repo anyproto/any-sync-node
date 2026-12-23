@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/ocache"
@@ -15,6 +16,9 @@ import (
 	"github.com/anyproto/any-sync/commonspace/mock_commonspace"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/net/rpc/rpctest"
+	"github.com/anyproto/any-sync/net/streampool"
+	"github.com/anyproto/any-sync/util/multiqueue"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -234,13 +238,12 @@ func TestStreamOpener_HandleMessage(t *testing.T) {
 		assert.Empty(t, fx.streamPool.notices())
 	})
 
-	t.Run("GetSpace error after IsAllow frees HeadUpdate buffer and returns error", func(t *testing.T) {
+	t.Run("GetSpace error after IsAllow drops the HeadUpdate and keeps the stream open", func(t *testing.T) {
 		fx := newStreamOpenerFixture(t)
 		ctx := peerProtoCtx(testClientPeerId, 14)
-		wantErr := errors.New("space load failed")
 		fx.spaceGetter.getFn = func(_ context.Context, id string) (NodeSpace, error) {
 			assert.Equal(t, testStreamSpaceId, id)
-			return nil, wantErr
+			return nil, errors.New("space load failed")
 		}
 		fx.mockAuth.EXPECT().IsAllow(ctx, auth.Action{
 			SpaceId: testStreamSpaceId,
@@ -249,9 +252,93 @@ func TestStreamOpener_HandleMessage(t *testing.T) {
 		}).Return(true)
 
 		hu := newHeadUpdateMsg(t, testStreamSpaceId, []byte("head-update"))
-		err := fx.opener.HandleMessage(ctx, testClientPeerId, hu)
-		require.ErrorIs(t, err, wantErr)
+		require.NoError(t, fx.opener.HandleMessage(ctx, testClientPeerId, hu))
+		assert.Equal(t, int32(1), fx.spaceGetter.calls.Load())
 		assert.Nil(t, hu.Bytes)
 		assert.Empty(t, fx.streamPool.notices())
 	})
+}
+
+// TestStreamOpener_SharedStream reads a real stream, because it is the stream pool
+// that closes the stream on an error of the handler
+func TestStreamOpener_SharedStream(t *testing.T) {
+	const (
+		healthySpaceId = "healthy.1"
+		failingSpaceId = "failing.1"
+	)
+	for _, tc := range []struct {
+		name string
+		// getFailing is GetSpace for failingSpaceId
+		getFailing func(ctrl *gomock.Controller) (NodeSpace, error)
+	}{
+		{
+			name: "space the node doesn't have",
+			getFailing: func(*gomock.Controller) (NodeSpace, error) {
+				return nil, spacesyncproto.ErrSpaceMissing
+			},
+		},
+		{
+			name: "space closed after it was found",
+			getFailing: func(ctrl *gomock.Controller) (NodeSpace, error) {
+				sp := mock_commonspace.NewMockSpace(ctrl)
+				sp.EXPECT().HandleMessage(gomock.Any(), gomock.Any()).Return(multiqueue.ErrClosed)
+				return sp, nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newStreamOpenerFixture(t)
+			ctrl := gomock.NewController(t)
+			fx.mockAuth.EXPECT().IsAllow(gomock.Any(), gomock.Any()).Return(true).Times(3)
+
+			delivered := make(chan string, 2)
+			healthySpace := mock_commonspace.NewMockSpace(ctrl)
+			healthySpace.EXPECT().HandleMessage(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, msg *objectmessages.HeadUpdate) error {
+					delivered <- msg.ObjectId()
+					return nil
+				},
+			).Times(2)
+			fx.spaceGetter.getFn = func(_ context.Context, id string) (NodeSpace, error) {
+				if id == failingSpaceId {
+					return tc.getFailing(ctrl)
+				}
+				return healthySpace, nil
+			}
+
+			stream := fx.openClientStream(t)
+			for _, msg := range []*spacesyncproto.ObjectSyncMessage{
+				{SpaceId: healthySpaceId, ObjectId: "before"},
+				{SpaceId: failingSpaceId, ObjectId: "failing"},
+				{SpaceId: healthySpaceId, ObjectId: "after"},
+			} {
+				require.NoError(t, stream.Send(msg))
+			}
+			for _, want := range []string{"before", "after"} {
+				select {
+				case got := <-delivered:
+					assert.Equal(t, want, got)
+				case <-time.After(5 * time.Second):
+					require.Failf(t, "head update not delivered", "objectId: %s", want)
+				}
+			}
+		})
+	}
+}
+
+// openClientStream opens an object sync stream to a node that reads it with the opener
+func (fx *streamOpenerFixture) openClientStream(t *testing.T) spacesyncproto.DRPCSpaceSync_ObjectSyncStreamClient {
+	t.Helper()
+	ctx := context.Background()
+	node := &rpcHandler{s: &service{streamPool: streampool.NewStreamPool(fx.opener, streampool.StreamConfig{})}}
+	testServer := rpctest.NewTestServer()
+	require.NoError(t, spacesyncproto.DRPCRegisterSpaceSync(testServer, node))
+	nodePeer, err := testServer.Dial("node")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = nodePeer.Close() })
+	conn, err := nodePeer.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	stream, err := spacesyncproto.NewDRPCSpaceSyncClient(conn).ObjectSyncStream(ctx)
+	require.NoError(t, err)
+	return stream
 }

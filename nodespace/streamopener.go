@@ -105,12 +105,19 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 		objectmessages.FreeHeadUpdate(syncMsg)
 		return nil
 	}
+	// The stream carries every space of the peer, and an error returned here closes it:
+	// a message that its space can't take is dropped.
 	sp, err := s.spaceGetter.GetSpace(peerCtx, spaceId)
 	if err != nil {
 		objectmessages.FreeHeadUpdate(syncMsg)
-		return
+		// debug: the service has logged the failed load
+		log.DebugCtx(peerCtx, "head update dropped: can't get space", zap.String("spaceId", spaceId), zap.Error(err))
+		return nil
 	}
-	return sp.HandleMessage(peerCtx, syncMsg)
+	if err = sp.HandleMessage(peerCtx, syncMsg); err != nil {
+		log.InfoCtx(peerCtx, "head update dropped", zap.String("spaceId", spaceId), zap.Error(err))
+	}
+	return nil
 }
 
 func (s *streamOpener) NewReadMessage() drpc.Message {
