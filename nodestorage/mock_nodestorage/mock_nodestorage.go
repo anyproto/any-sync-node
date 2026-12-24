@@ -479,6 +479,26 @@ func (mr *MockIndexStorageMockRecorder) ReadSpacesByStatus(ctx, status, iterFunc
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReadSpacesByStatus", reflect.TypeOf((*MockIndexStorage)(nil).ReadSpacesByStatus), ctx, status, iterFunc)
 }
 
+// ReplaceStatus mocks base method.
+func (m *MockIndexStorage) ReplaceStatus(ctx context.Context, spaceId string, to nodestorage.SpaceStatus, from ...nodestorage.SpaceStatus) (bool, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, spaceId, to}
+	for _, a := range from {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "ReplaceStatus", varargs...)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ReplaceStatus indicates an expected call of ReplaceStatus.
+func (mr *MockIndexStorageMockRecorder) ReplaceStatus(ctx, spaceId, to any, from ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, spaceId, to}, from...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReplaceStatus", reflect.TypeOf((*MockIndexStorage)(nil).ReplaceStatus), varargs...)
+}
+
 // SetDeletionLogId mocks base method.
 func (m *MockIndexStorage) SetDeletionLogId(ctx context.Context, id string) error {
 	m.ctrl.T.Helper()

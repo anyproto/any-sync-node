@@ -119,6 +119,46 @@ func TestResharder_DrainSpace(t *testing.T) {
 			require.ErrorIs(t, fx.deleteLocal(ctx, spaceId, okEntry()), statusErr)
 		}
 	})
+	t.Run("stopped after the object is gone", func(t *testing.T) {
+		fx := newFixture(t)
+		stopCtx, stop := context.WithCancel(ctx)
+		fx.storage.EXPECT().DeleteSpaceStorage(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved).Return(true, nil)
+		fx.spaceService.EXPECT().EvictSpace(spaceId)
+		fx.archiveStore.EXPECT().Delete(gomock.Any(), spaceId).DoAndReturn(func(context.Context, string) error {
+			stop()
+			return nil
+		})
+		// an Archived space without any data would be marked as broken
+		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved, gomock.Any()).DoAndReturn(
+			func(ctx context.Context, _ string, _ nodestorage.SpaceStatus, _ ...nodestorage.SpaceStatus) (bool, error) {
+				return true, ctx.Err()
+			})
+		require.NoError(t, fx.deleteLocal(stopCtx, spaceId, archivedEntry()))
+	})
+	t.Run("no local data", func(t *testing.T) {
+		// not replaced: archived or deleted since the entry was read
+		for _, replaced := range []bool{true, false} {
+			fx := newFixture(t)
+			fx.nodeConf.EXPECT().IsResponsible(spaceId).Return(false)
+			fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(okEntry(), nil)
+			fx.storage.EXPECT().SpaceExists(spaceId).Return(false)
+			fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved, nodestorage.SpaceStatusOk).Return(replaced, nil)
+			ok, err := fx.drainSpace(spaceId)
+			require.NoError(t, err)
+			assert.Equal(t, replaced, ok)
+		}
+	})
+	t.Run("archived without an object, deleted meanwhile", func(t *testing.T) {
+		fx := newFixture(t)
+		fx.nodeConf.EXPECT().IsResponsible(spaceId).Return(false)
+		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(archivedEntry(), nil)
+		fx.archiveStore.EXPECT().Exists(gomock.Any(), spaceId).Return(false, nil)
+		fx.storage.EXPECT().SpaceExists(spaceId).Return(true)
+		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusOk, nodestorage.SpaceStatusArchived).Return(false, nil)
+		ok, err := fx.drainSpace(spaceId)
+		require.NoError(t, err)
+		assert.False(t, ok)
+	})
 	t.Run("not enough acks parks and converges", func(t *testing.T) {
 		fx := newFixture(t)
 		fx.nodeConf.EXPECT().IsResponsible(spaceId).Return(false)
@@ -295,7 +335,9 @@ func (fx *fixture) expectDeleteLocal() {
 		fx.storage.EXPECT().DeleteSpaceStorage(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved).Return(true, nil),
 		fx.spaceService.EXPECT().EvictSpace(spaceId),
 		fx.archiveStore.EXPECT().Delete(gomock.Any(), spaceId).Return(nil),
-		fx.indexStorage.EXPECT().SetSpaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved, "").Return(nil),
+		// a deletion status isn't among the replaced ones
+		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved,
+			nodestorage.SpaceStatusOk, nodestorage.SpaceStatusArchived, nodestorage.SpaceStatusError).Return(true, nil),
 	)
 }
 

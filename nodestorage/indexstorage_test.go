@@ -2,6 +2,7 @@ package nodestorage
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -210,4 +211,38 @@ func createTestIndexStorage(ctx context.Context, tempDir string) (IndexStorage, 
 		return nil, err
 	}
 	return OpenIndexStorage(ctx, dbPath)
+}
+
+func TestIndexStorage_ReplaceStatus(t *testing.T) {
+	index, err := createTestIndexStorage(ctx, t.TempDir())
+	require.NoError(t, err)
+	defer index.Close()
+	for _, current := range []SpaceStatus{SpaceStatusOk, SpaceStatusArchived, SpaceStatusRemove, SpaceStatusRemovePrepare} {
+		for _, from := range []SpaceStatus{SpaceStatusOk, SpaceStatusArchived} {
+			spaceId := fmt.Sprintf("space%d%d", current, from)
+			require.NoError(t, index.SetSpaceStatus(ctx, spaceId, current, ""))
+			ok, err := index.ReplaceStatus(ctx, spaceId, SpaceStatusMoved, from)
+			require.NoError(t, err)
+			require.Equal(t, current == from, ok)
+			want := current
+			if ok {
+				want = SpaceStatusMoved
+			}
+			status, err := index.SpaceStatus(ctx, spaceId)
+			require.NoError(t, err)
+			require.Equal(t, want, status)
+		}
+	}
+	// no entry counts as Ok
+	ok, err := index.ReplaceStatus(ctx, "unknown", SpaceStatusMoved, SpaceStatusOk)
+	require.NoError(t, err)
+	require.True(t, ok)
+	// one of several
+	require.NoError(t, index.SetSpaceStatus(ctx, "failed", SpaceStatusError, ""))
+	ok, err = index.ReplaceStatus(ctx, "failed", SpaceStatusMoved, SpaceStatusOk, SpaceStatusError)
+	require.NoError(t, err)
+	require.True(t, ok)
+	status, err := index.SpaceStatus(ctx, "failed")
+	require.NoError(t, err)
+	require.Equal(t, SpaceStatusMoved, status)
 }

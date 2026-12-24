@@ -299,8 +299,9 @@ func (r *resharder) drainSpace(spaceId string) (ok bool, err error) {
 			// the object is gone but the db is present: repair the status first
 			// (opening a space whose index says Archived would trigger a restore
 			// of the very object that is missing) and hand it off as live
-			if err = index.SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusOk, ""); err != nil {
-				return false, err
+			replaced, rErr := index.ReplaceStatus(ctx, spaceId, nodestorage.SpaceStatusOk, nodestorage.SpaceStatusArchived)
+			if rErr != nil || !replaced {
+				return false, rErr
 			}
 			status = nodestorage.SpaceStatusOk
 		}
@@ -314,7 +315,7 @@ func (r *resharder) drainSpace(spaceId string) (ok bool, err error) {
 	if status == nodestorage.SpaceStatusOk {
 		if !r.storage.SpaceExists(spaceId) {
 			// index entry without local data: nothing to hand off
-			return true, index.SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusMoved, "")
+			return index.ReplaceStatus(ctx, spaceId, nodestorage.SpaceStatusMoved, nodestorage.SpaceStatusOk)
 		}
 		if newHash, compressedSize, uncompressedSize, err = r.archive.ForceArchive(ctx, spaceId); err != nil {
 			return false, err
@@ -416,7 +417,11 @@ func (r *resharder) deleteLocal(ctx context.Context, spaceId string, entry nodes
 	if dErr := r.archiveStore.Delete(ctx, spaceId); dErr != nil && !errors.Is(dErr, archivestore.ErrNotFound) {
 		log.Warn("drain: can't delete archive object", zap.String("spaceId", spaceId), zap.Error(dErr))
 	}
-	if err = r.storage.IndexStorage().SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusMoved, ""); err != nil {
+	// a status that the deletion log wrote meanwhile stays: a deleted space that is
+	// marked Moved could be adopted again. Error comes from an archiver that found
+	// no store anymore.
+	if _, err = r.storage.IndexStorage().ReplaceStatus(context.WithoutCancel(ctx), spaceId, nodestorage.SpaceStatusMoved,
+		nodestorage.SpaceStatusOk, nodestorage.SpaceStatusArchived, nodestorage.SpaceStatusError); err != nil {
 		return
 	}
 	log.Info("space handed off and deleted locally", zap.String("spaceId", spaceId))
