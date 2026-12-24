@@ -301,7 +301,8 @@ func (r *reconciler) reconcile(ctx context.Context, p peer.Peer, spaceId string,
 		// the last sync had an effect, so the next one is worth trying soon
 		m.heads, m.delay = found, 0
 	}
-	if !r.isOpen(ctx, spaceId) {
+	open := r.isOpen(ctx, spaceId)
+	if !open {
 		if !m.load {
 			m.load = true
 			return m, true
@@ -310,7 +311,7 @@ func (r *reconciler) reconcile(ctx context.Context, p peer.Peer, spaceId string,
 			return m, true
 		}
 	}
-	log.InfoCtx(ctx, "copies of the space differ, sync", zap.Bool("load", m.load), zap.Duration("lastDelay", m.delay))
+	log.InfoCtx(ctx, "copies of the space differ, sync", zap.Bool("open", open), zap.Duration("backoff", m.delay))
 	if err = r.sync(ctx, p, spaceId); err != nil {
 		log.InfoCtx(ctx, "can't sync space", zap.Error(err))
 	}
