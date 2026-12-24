@@ -62,7 +62,7 @@ space:
 storage:
   path: db
   anyStorePath: anyDb
-  anyStoreSynchronous: "off"
+  anyStoreSynchronous: "normal"
 metric:
   addr: ":7001"
 nodeSync:

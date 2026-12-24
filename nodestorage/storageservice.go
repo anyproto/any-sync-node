@@ -125,6 +125,9 @@ func (s *storageService) Init(a *app.App) (err error) {
 	if s.synchronous, err = cfg.anyStoreSynchronous(); err != nil {
 		return err
 	}
+	if s.synchronous == "off" {
+		log.Warn("storage.anyStoreSynchronous is off: a power loss or a host crash can corrupt space stores; use normal or full")
+	}
 	s.archive = a.MustComponent(archiveCName).(archiveService)
 	s.updater = newSpaceUpdater(func(updates []SpaceUpdate) {
 		if s.indexStorage == nil {
