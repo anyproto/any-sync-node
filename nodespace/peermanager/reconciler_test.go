@@ -143,12 +143,20 @@ func TestReconciler_LoadsOfOthersDontHoldUpOpenSpaces(t *testing.T) {
 		fx := newReconcilerFixture(t)
 		fx.setHeads("aa", "bb")
 		fx.isOpen = func(spaceId string) bool { return spaceId == testSpace }
-		fx.onPick = func(ctx context.Context, spaceId string) {
-			// somebody else is loading the space
-			if spaceId != testSpace {
-				<-ctx.Done()
+		// somebody else is loading the other spaces
+		loading := make(chan struct{})
+		waitForLoad := func(ctx context.Context, spaceId string) error {
+			if spaceId == testSpace {
+				return nil
+			}
+			select {
+			case <-loading:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 		}
+		fx.onPick, fx.onLoad = waitForLoad, waitForLoad
 		var synced []string
 		fx.onSync = func(_ context.Context, spaceId string) error {
 			fx.mu.Lock()
@@ -163,6 +171,7 @@ func TestReconciler_LoadsOfOthersDontHoldUpOpenSpaces(t *testing.T) {
 		fx.spaceChanged(testSpace)
 		fx.sleep(compareDelay + 2*checkPeriod)
 		assert.Contains(t, synced, testSpace)
+		close(loading)
 		fx.sleep(retryDelay)
 		assert.Len(t, fx.loaded, workersPerPeer)
 	})
@@ -315,19 +324,19 @@ func TestReconciler_ErrorIsRetried(t *testing.T) {
 }
 
 func TestReconciler_FailedSyncIsRetried(t *testing.T) {
-	failOnce := func() func() error {
+	failOnce := func() func(context.Context, string) error {
 		err := errors.New("overloaded")
-		return func() error {
+		return func(context.Context, string) error {
 			defer func() { err = nil }()
 			return err
 		}
 	}
 	for name, fail := range map[string]func(fx *reconcilerFixture){
-		"load": func(fx *reconcilerFixture) { fx.onLoad = failOnce() },
-		"sync": func(fx *reconcilerFixture) {
-			failSync := failOnce()
-			fx.onSync = func(context.Context, string) error { return failSync() }
+		"load": func(fx *reconcilerFixture) {
+			fx.isOpen = func(string) bool { return false }
+			fx.onLoad = failOnce()
 		},
+		"sync": func(fx *reconcilerFixture) { fx.onSync = failOnce() },
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -506,7 +515,7 @@ func TestReconciler_OwnerChangesDuringLoad(t *testing.T) {
 		fx := newReconcilerFixture(t)
 		fx.setHeads("aa", "bb")
 		fx.isOpen = func(string) bool { return false }
-		fx.onLoad = func() error {
+		fx.onLoad = func(context.Context, string) error {
 			fx.owners = nil
 			return nil
 		}
@@ -541,8 +550,11 @@ func TestReconciler_CloseEndsSync(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fx := newReconcilerFixture(t)
 		fx.setHeads("aa", "bb")
+		ended := false
 		fx.onSync = func(ctx context.Context, _ string) error {
 			<-ctx.Done()
+			time.Sleep(time.Second)
+			ended = true
 			return ctx.Err()
 		}
 		fx.spaceChanged(testSpace)
@@ -550,7 +562,8 @@ func TestReconciler_CloseEndsSync(t *testing.T) {
 		require.Equal(t, 1, fx.synced)
 		started := time.Now()
 		require.NoError(t, fx.close(ctx))
-		assert.Zero(t, time.Since(started))
+		assert.True(t, ended, "close doesn't wait for the worker")
+		assert.Equal(t, time.Second, time.Since(started))
 	})
 }
 
@@ -568,8 +581,8 @@ type reconcilerFixture struct {
 	loaded map[string]int
 	synced int
 	isOpen func(spaceId string) bool
-	onPick func(ctx context.Context, spaceId string)
-	onLoad func() error
+	onPick func(ctx context.Context, spaceId string) error
+	onLoad func(ctx context.Context, spaceId string) error
 	onSync func(ctx context.Context, spaceId string) error
 	// onLookup is called for testPeer only
 	onLookup func(ctx context.Context) error
@@ -581,8 +594,8 @@ func newReconcilerFixture(t *testing.T) *reconcilerFixture {
 		loaded: make(map[string]int),
 		owners: []string{testPeer},
 		isOpen: func(string) bool { return true },
-		onPick: func(context.Context, string) {},
-		onLoad: func() error { return nil },
+		onPick: func(context.Context, string) error { return nil },
+		onLoad: func(context.Context, string) error { return nil },
 		onSync: func(context.Context, string) error { return nil },
 
 		onLookup: func(context.Context) error { return nil },
@@ -678,20 +691,22 @@ type fakeSpaces struct {
 }
 
 func (f fakeSpaces) PickSpace(ctx context.Context, id string) (nodespace.NodeSpace, error) {
-	f.fx.onPick(ctx, id)
+	if err := f.fx.onPick(ctx, id); err != nil {
+		return nil, err
+	}
 	if !f.fx.isOpen(id) {
 		return nil, ocache.ErrNotExists
 	}
 	return fakeSpace{fx: f.fx, id: id}, nil
 }
 
-func (f fakeSpaces) GetSpace(_ context.Context, id string) (nodespace.NodeSpace, error) {
+func (f fakeSpaces) GetSpace(ctx context.Context, id string) (nodespace.NodeSpace, error) {
 	if !f.fx.isOpen(id) {
 		f.fx.mu.Lock()
-		defer f.fx.mu.Unlock()
 		f.fx.loaded[id]++
+		f.fx.mu.Unlock()
 	}
-	if err := f.fx.onLoad(); err != nil {
+	if err := f.fx.onLoad(ctx, id); err != nil {
 		return nil, err
 	}
 	return fakeSpace{fx: f.fx, id: id}, nil

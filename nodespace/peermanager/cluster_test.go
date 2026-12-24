@@ -226,7 +226,11 @@ func (n *clusterNode) waitBroadcasts(t *testing.T) {
 			return nil, nil
 		}) == nil
 	}, waitTimeout, waitTick, "no room in the dial queue")
-	<-done
+	select {
+	case <-done:
+	case <-time.After(waitTimeout):
+		require.Fail(t, "the dial queue is stuck")
+	}
 }
 
 // stopLoops leaves it to the test when changed spaces are compared, however long its other steps take
