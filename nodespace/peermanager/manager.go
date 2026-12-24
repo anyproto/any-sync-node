@@ -75,6 +75,9 @@ func (n *nodePeerManager) BroadcastMessage(ctx context.Context, msg drpc.Message
 }
 
 func (n *nodePeerManager) GetResponsiblePeers(ctx context.Context) (peers []peer.Peer, err error) {
+	if p, ok := ctx.Value(onlyPeerKey{}).(peer.Peer); ok {
+		return []peer.Peer{p}, nil
+	}
 	return n.getResponsiblePeers(ctx, n.p.pool)
 }
 
