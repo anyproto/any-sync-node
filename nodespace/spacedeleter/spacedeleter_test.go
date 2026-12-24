@@ -2,6 +2,7 @@ package spacedeleter
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/anyproto/any-sync-node/nodespace"
 	"github.com/anyproto/any-sync-node/nodespace/mock_nodespace"
 	"github.com/anyproto/any-sync-node/nodestorage"
+	"github.com/anyproto/any-sync-node/nodestorage/mock_nodestorage"
 	"github.com/anyproto/any-sync-node/nodesync"
 	"github.com/anyproto/any-sync-node/nodesync/mock_nodesync"
 
@@ -168,6 +170,29 @@ func TestSpaceDeleter_TimeoutRepeatsRecord(t *testing.T) {
 	id, err := fx.storage.IndexStorage().DeletionLogId(ctx)
 	require.NoError(t, err)
 	require.Equal(t, rec.Id, id)
+}
+
+func TestSpaceDeleter_FailedDeletion(t *testing.T) {
+	const spaceId = "space.1"
+	deleteErr := errors.New("no status")
+	for _, closed := range []bool{true, false} {
+		ctrl := gomock.NewController(t)
+		storage := mock_nodestorage.NewMockNodeStorage(ctrl)
+		index := mock_nodestorage.NewMockIndexStorage(ctrl)
+		spaces := mock_nodespace.NewMockService(ctrl)
+		s := &spaceDeleter{deletionStorage: index, storageProvider: storage, spaceService: spaces}
+
+		index.EXPECT().SpaceStatus(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusRemovePrepare, nil)
+		storage.EXPECT().DeleteSpaceStorage(gomock.Any(), spaceId, nodestorage.SpaceStatusRemove).Return(closed, deleteErr)
+		if closed {
+			// the space would be used without its db
+			spaces.EXPECT().EvictSpace(spaceId)
+		}
+		// no SetDeletionLogId: the next pass processes the record again
+		require.ErrorIs(t, s.processDeletionRecord(ctx, &coordinatorproto.DeletionLogRecord{
+			Id: "1", SpaceId: spaceId, Status: coordinatorproto.DeletionLogRecordStatus_Remove,
+		}), deleteErr)
+	}
 }
 
 type forceRemover interface {

@@ -398,10 +398,11 @@ func (r *resharder) drainSpace(spaceId string) (ok bool, err error) {
 }
 
 func (r *resharder) deleteLocal(ctx context.Context, spaceId string, entry nodestorage.SpaceStatusEntry) (err error) {
-	// the status is written last: a crash before it leaves the space a drain
-	// candidate and the next cycle finishes the job. An archived space keeps the
-	// status until its object is gone, so that no other object is adopted in the
-	// meantime.
+	// Moved is written right after the data is removed: a crash before it leaves
+	// the space a drain candidate and the next cycle finishes the job. An archived
+	// space keeps its status until its object is gone, so that no other object is
+	// adopted in the meantime. The object of any other space goes after Moved: no
+	// cycle comes back for it, the archive sweeper collects what is left.
 	archived := entry.Status == nodestorage.SpaceStatusArchived
 	if archived {
 		r.deleteObject(ctx, spaceId)
