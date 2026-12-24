@@ -43,7 +43,9 @@ func New() Service {
 type Service interface {
 	GetSpace(ctx context.Context, id string) (NodeSpace, error)
 	PickSpace(ctx context.Context, id string) (NodeSpace, error)
-	EvictSpace(ctx context.Context, id string) error
+	// EvictSpace closes the space and removes it from the cache. It doesn't wait:
+	// a load in flight has to end first.
+	EvictSpace(id string)
 	Cache() ocache.OCache
 	GetStats(ctx context.Context, id string, treeTop int) (nodestorage.SpaceStats, error)
 	// SetAclObserver registers a callback invoked with a spaceId whenever that
@@ -97,9 +99,15 @@ func (s *service) Run(ctx context.Context) (err error) {
 	return
 }
 
-func (s *service) EvictSpace(ctx context.Context, id string) (err error) {
-	_, err = s.spaceCache.Remove(ctx, id)
-	return
+func (s *service) EvictSpace(id string) {
+	go func() {
+		ok, err := s.spaceCache.Remove(context.Background(), id)
+		if !ok {
+			// not cached, or its load failed
+			return
+		}
+		log.Info("space evicted", zap.String("spaceId", id), zap.Error(err))
+	}()
 }
 
 func (s *service) PickSpace(ctx context.Context, id string) (NodeSpace, error) {

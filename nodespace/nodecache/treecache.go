@@ -28,6 +28,12 @@ const (
 	payloadKey
 )
 
+// cachedTree is a tree with the space it was built on.
+type cachedTree struct {
+	objecttree.ObjectTree
+	space nodespace.NodeSpace
+}
+
 type treeCache struct {
 	gcttl       int
 	cache       ocache.OCache
@@ -37,7 +43,7 @@ type treeCache struct {
 func (c *treeCache) ValidateAndPutTree(ctx context.Context, spaceId string, payload treestorage.TreeStorageCreatePayload) error {
 	ctx = context.WithValue(ctx, spaceKey, spaceId)
 	ctx = context.WithValue(ctx, payloadKey, payload)
-	_, err := c.cache.Get(ctx, payload.RootRawChange.Id)
+	_, err := c.get(ctx, payload.RootRawChange.Id)
 	return err
 }
 
@@ -64,11 +70,16 @@ func (c *treeCache) Init(a *app.App) (err error) {
 			if err != nil {
 				return
 			}
-			payload, ok := ctx.Value(payloadKey).(treestorage.TreeStorageCreatePayload)
-			if ok {
-				return space.TreeBuilder().PutTree(ctx, payload, nil)
+			var tr objecttree.ObjectTree
+			if payload, ok := ctx.Value(payloadKey).(treestorage.TreeStorageCreatePayload); ok {
+				tr, err = space.TreeBuilder().PutTree(ctx, payload, nil)
+			} else {
+				tr, err = space.TreeBuilder().BuildTree(ctx, id, objecttreebuilder.BuildTreeOpts{})
 			}
-			return space.TreeBuilder().BuildTree(ctx, id, objecttreebuilder.BuildTreeOpts{})
+			if err != nil {
+				return nil, err
+			}
+			return &cachedTree{ObjectTree: tr, space: space}, nil
 		},
 		ocache.WithLogger(log.Sugar()),
 		ocache.WithGCPeriod(time.Minute),
@@ -85,12 +96,28 @@ func (c *treeCache) Name() (name string) {
 func (c *treeCache) GetTree(ctx context.Context, spaceId, id string) (tr objecttree.ObjectTree, err error) {
 	// TODO: check that tree is in space
 	ctx = context.WithValue(ctx, spaceKey, spaceId)
-	value, err := c.cache.Get(ctx, id)
-	if err != nil {
-		return
+	return c.get(ctx, id)
+}
+
+// get returns the tree of a live space. An evicted space leaves its trees in
+// the cache: they use a closed db, so they are removed and loaded again.
+func (c *treeCache) get(ctx context.Context, id string) (tr objecttree.ObjectTree, err error) {
+	for {
+		value, err := c.cache.Get(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		cached := value.(*cachedTree)
+		if !nodespace.IsClosed(cached.space) {
+			return cached.ObjectTree, nil
+		}
+		if _, err = c.cache.RemoveSame(ctx, id, value); err != nil {
+			log.Debug("can't remove a tree of a closed space", zap.String("treeId", id), zap.Error(err))
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 	}
-	tr = value.(objecttree.ObjectTree)
-	return
 }
 
 func (c *treeCache) DeleteTree(ctx context.Context, spaceId, treeId string) (err error) {
