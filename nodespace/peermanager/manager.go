@@ -112,14 +112,14 @@ func (n *nodePeerManager) isResponsible(peerId string) bool {
 }
 
 func (n *nodePeerManager) getResponsiblePeersObjects() []responsiblePeer {
+	n.responsiblePeersMu.Lock()
+	defer n.responsiblePeersMu.Unlock()
 	if len(n.responsiblePeers) != 0 && time.Since(n.responsiblePeersUpdated.Load()) < time.Minute {
 		return n.responsiblePeers
 	}
-
-	n.responsiblePeersMu.Lock()
-	defer n.responsiblePeersMu.Unlock()
 	nodeIds := n.p.nodeconf.NodeIds(n.spaceId)
-	n.responsiblePeers = n.responsiblePeers[:0]
+	// a new slice, because others may be reading the old one
+	n.responsiblePeers = make([]responsiblePeer, 0, len(nodeIds))
 	for _, peerId := range nodeIds {
 		n.responsiblePeers = append(n.responsiblePeers, responsiblePeer{peerId: peerId})
 	}
