@@ -77,6 +77,7 @@ type peerMarks struct {
 
 // nextDue returns the mark that has been due for the longest time.
 // Only one worker loads spaces, because it has to wait for its turn. The others are for the open ones.
+// It looks at all marks: these are some thousands even after a day without the peer, and 100,000 take about 2 ms.
 func (p *peerMarks) nextDue(now time.Time) (spaceId string, next mark, ok bool) {
 	loading := false
 	for _, m := range p.running {
