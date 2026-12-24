@@ -19,6 +19,7 @@ import (
 
 	anystore "github.com/anyproto/any-store"
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/headsync/statestorage"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/testutil/anymock"
@@ -752,6 +753,48 @@ func TestStorageService_DeleteSpaceStorage_Exclusive(t *testing.T) {
 		require.NoError(t, <-deleted)
 		require.NoDirExists(t, ss.StoreDir(spaceId))
 	})
+}
+
+// cancelCache ends a context when a container is removed.
+type cancelCache struct {
+	ocache.OCache
+	cancel context.CancelFunc
+	// lost lets another remover win
+	lost bool
+}
+
+func (c cancelCache) Remove(ctx context.Context, id string) (ok bool, err error) {
+	defer c.cancel()
+	if c.lost {
+		return false, nil
+	}
+	return c.OCache.Remove(ctx, id)
+}
+
+func TestStorageService_DeleteSpaceStorage_Closed(t *testing.T) {
+	for _, lost := range []bool{true, false} {
+		ss := newStorageService(t)
+		payload := NewStorageCreatePayload(t)
+		spaceId := payload.SpaceHeaderWithId.Id
+		st, err := ss.CreateSpaceStorage(ctx, payload)
+		require.NoError(t, err)
+
+		// the time is up after the db was closed: the data stays
+		deleteCtx, cancel := context.WithCancel(ctx)
+		cache := ss.cache
+		ss.cache = cancelCache{OCache: cache, cancel: cancel, lost: lost}
+		closed, err := ss.DeleteSpaceStorage(deleteCtx, spaceId, SpaceStatusMoved)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, !lost, closed)
+		require.True(t, ss.SpaceExists(spaceId))
+
+		ss.cache = cache
+		_, err = st.StateStorage().GetState(ctx)
+		require.Equal(t, closed, err != nil, "closed tells whether the db is closed")
+		require.NoError(t, st.Close(ctx))
+		require.NoError(t, ss.ForceRemove(spaceId))
+		require.NoError(t, ss.Close(ctx))
+	}
 }
 
 func newStorageService(t *testing.T) *storageService {
