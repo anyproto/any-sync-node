@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
@@ -240,4 +241,76 @@ func TestStreamOpener_ReleasesStreamConn(t *testing.T) {
 		defer cancel()
 		require.NoError(t, fx.peer.headSync(ctx))
 	})
+}
+
+// slowCloseConn is closed at once, like a drpc conn, but its Close returns only after finishClose
+type slowCloseConn struct {
+	drpc.Conn
+	stream      drpc.Stream
+	streamErr   error
+	closed      chan struct{}
+	finishClose chan struct{}
+}
+
+func (c *slowCloseConn) NewStream(context.Context, string, drpc.Encoding) (drpc.Stream, error) {
+	return c.stream, c.streamErr
+}
+
+func (c *slowCloseConn) Closed() <-chan struct{} { return c.closed }
+
+func (c *slowCloseConn) Close() error {
+	close(c.closed)
+	<-c.finishClose
+	return nil
+}
+
+type slowClosePeer struct {
+	rpctest.MockPeer
+	conn     *slowCloseConn
+	released atomic.Bool
+}
+
+func (p *slowClosePeer) AcquireDrpcConn(context.Context) (drpc.Conn, error) { return p.conn, nil }
+
+func (p *slowClosePeer) ReleaseDrpcConn(context.Context, drpc.Conn) { p.released.Store(true) }
+
+type ctxStream struct {
+	drpc.Stream
+	ctx context.Context
+}
+
+func (s ctxStream) Context() context.Context { return s.ctx }
+
+func TestAcquireStreamConn_SlowClose(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		streamErr error
+	}{
+		{name: "stream ends"},
+		{name: "stream can't be opened", streamErr: errors.New("failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				streamCtx, endStream := context.WithCancel(context.Background())
+				p := &slowClosePeer{conn: &slowCloseConn{
+					stream:      ctxStream{ctx: streamCtx},
+					streamErr:   tc.streamErr,
+					closed:      make(chan struct{}),
+					finishClose: make(chan struct{}),
+				}}
+				conn, err := AcquireStreamConn(context.Background(), p)
+				require.NoError(t, err)
+				// returns while the close is stalled; waiting for it here is a deadlock
+				_, err = conn.NewStream(context.Background(), "", nil)
+				require.ErrorIs(t, err, tc.streamErr)
+				endStream()
+
+				synctest.Wait()
+				assert.False(t, p.released.Load(), "sub connection released while it was closing")
+				close(p.conn.finishClose)
+				synctest.Wait()
+				assert.True(t, p.released.Load(), "closed sub connection not released")
+			})
+		})
+	}
 }
