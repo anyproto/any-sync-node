@@ -16,8 +16,8 @@ type Config struct {
 	// off, normal or full, in any case; empty means normal.
 	//   - off: a power loss or a host crash can corrupt stores ("database disk
 	//     image is malformed"), the busiest first, and the node may not notice it.
-	//   - normal: the stores stay intact, but their last commits can be lost, up
-	//     to a whole new space; only another copy of the space can bring them back.
+	//   - normal: the stores stay intact, but a power loss can take back their
+	//     last commits, up to a whole new space.
 	//   - full: a commit is on the disk when it returns, at the cost of a disk
 	//     sync per commit.
 	// SQLite's extra is not accepted: any-store runs in WAL mode, where extra
