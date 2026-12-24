@@ -412,6 +412,8 @@ func TestReconciler_SyncEndsConnection(t *testing.T) {
 		fx.spaceChanged(testSpace + "2")
 		fx.sleep(compareDelay + retryDelay)
 		assert.Positive(t, synced[testSpace+"2"], "the first space holds up the other")
+		fx.sleep(retryDelay + 2*checkPeriod)
+		assert.Greater(t, synced[testSpace], 1, "the first space is forgotten")
 	})
 }
 

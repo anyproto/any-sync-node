@@ -32,6 +32,11 @@ func TestReconcile_DialSlowly(t *testing.T) {
 			spaceId, owner := c.createSharedSpace(t)
 			treeId := c.addTreeToAll(t, spaceId, owner)
 
+			// A pull would bring the others all changes of the tree.
+			// They make one if they get an update after a dropped one, or if a request of the setup is late.
+			for _, n := range c.nodes[1:] {
+				n.setDown(c.nodes...)
+			}
 			dialQueueDrops.Store(0)
 			c.nodes[0].pool.lookups.close()
 			for i := range 20 {
@@ -41,6 +46,9 @@ func TestReconcile_DialSlowly(t *testing.T) {
 
 			c.requireStayDifferent(t, spaceId)
 			assert.Positive(t, dialQueueDrops.Load())
+			for _, n := range c.nodes[1:] {
+				n.setDown()
+			}
 			// the others may have got some of the changes, and marks for them
 			c.requireReconciled(t, spaceId, c.nodes[0])
 		})
