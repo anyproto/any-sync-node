@@ -8,7 +8,6 @@ import (
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
-	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -120,35 +119,47 @@ func (s *spaceDeleter) processDeletionRecord(ctx context.Context, rec *coordinat
 		return err
 	}
 
+	deleteObject := func() error {
+		aErr := s.archiveStore.Delete(ctx, rec.SpaceId)
+		if errors.Is(aErr, archivestore.ErrNotFound) || errors.Is(aErr, archivestore.ErrDisabled) {
+			return nil
+		}
+		return aErr
+	}
 	deleteSpace := func() error {
 		if prevStatus == nodestorage.SpaceStatusArchived {
-			// the space lives in the archive store: delete the object directly
-			// instead of restoring it just to delete the db
-			if aErr := s.archiveStore.Delete(ctx, rec.SpaceId); aErr != nil && !errors.Is(aErr, archivestore.ErrNotFound) && !errors.Is(aErr, archivestore.ErrDisabled) {
+			// the space lives in the archive store: it isn't removed until the
+			// object is
+			if aErr := deleteObject(); aErr != nil {
 				return aErr
 			}
 		}
 		// remove the local db too: even for archived spaces a directory may
-		// linger (e.g. a crash between restore and the status flip). With the
-		// object already gone the restore attempt inside fails fast and the
-		// directory is removed regardless.
-		err = s.storageProvider.DeleteSpaceStorage(ctx, rec.SpaceId)
-		if err != nil && !errors.Is(err, spacestorage.ErrSpaceStorageMissing) && !errors.Is(err, archivestore.ErrNotFound) {
-			return err
+		// linger (e.g. a crash between restore and the status flip)
+		closed, err := s.storageProvider.DeleteSpaceStorage(ctx, rec.SpaceId, nodestorage.SpaceStatusRemove)
+		if closed {
+			// a loaded space would go on syncing without its db
+			s.spaceService.EvictSpace(rec.SpaceId)
 		}
+		return err
+	}
+	finishRemove := func() error {
 		// remove a leftover archive object if any (restore keeps objects)
-		if aErr := s.archiveStore.Delete(ctx, rec.SpaceId); aErr != nil && !errors.Is(aErr, archivestore.ErrNotFound) && !errors.Is(aErr, archivestore.ErrDisabled) {
+		if aErr := deleteObject(); aErr != nil {
+			if ctx.Err() != nil {
+				// the time is up: the next pass processes the record again
+				return ctx.Err()
+			}
 			log.Warn("can't delete archive object", zap.Error(aErr))
 		}
-		return s.deletionStorage.SetSpaceStatus(ctx, rec.SpaceId, nodestorage.SpaceStatusRemove, rec.Id)
+		return s.deletionStorage.SetDeletionLogId(ctx, rec.Id)
 	}
 	if prevStatus == nodestorage.SpaceStatusRemove {
 		log.Debug("space is already removed")
-		err := s.deletionStorage.SetDeletionLogId(ctx, rec.Id)
-		if err != nil {
-			return err
+		if rec.Status == coordinatorproto.DeletionLogRecordStatus_Remove {
+			return finishRemove()
 		}
-		return nil
+		return s.deletionStorage.SetDeletionLogId(ctx, rec.Id)
 	}
 
 	switch rec.Status {
@@ -179,6 +190,7 @@ func (s *spaceDeleter) processDeletionRecord(ctx context.Context, rec *coordinat
 		if err != nil {
 			return err
 		}
+		return finishRemove()
 	case coordinatorproto.DeletionLogRecordStatus_OwnershipChange:
 		log.Debug("received ownership change record")
 		err := s.deletionStorage.SetDeletionLogId(ctx, rec.Id)

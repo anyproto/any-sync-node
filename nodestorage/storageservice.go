@@ -46,6 +46,7 @@ const (
 	createKeyVal optKey = 0
 	doKeyVal     optKey = 1
 	doAfterOpen  optKey = 2
+	deleteKeyVal optKey = 3
 )
 
 func anyStoreConfig(synchronous string) *anystore.Config {
@@ -74,7 +75,11 @@ type NodeStorage interface {
 	OnDeleteStorage(onDelete func(ctx context.Context, spaceId string))
 	OnWriteHash(onWrite func(ctx context.Context, spaceId, hash string))
 	StoreDir(spaceId string) (path string)
-	DeleteSpaceStorage(ctx context.Context, spaceId string) error
+	// DeleteSpaceStorage closes the space db, removes its directory and writes
+	// the final status. Nobody can open or create the space in between. A loaded
+	// space is not unloaded: when closed is true, also with an error, its db is
+	// gone and the caller evicts it.
+	DeleteSpaceStorage(ctx context.Context, spaceId string, status SpaceStatus) (closed bool, err error)
 	ForceRemove(id string) (err error)
 	GetStats(ctx context.Context, id string, treeTop int) (spaceStats SpaceStats, err error)
 	// DiskGen returns the storage-root generation marker; DiskGen().Fresh()
@@ -286,6 +291,12 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 			cont.debugInfo = info
 		}
 	}()
+
+	if deleteFn, ok := ctx.Value(deleteKeyVal).(func()); ok {
+		deleteFn()
+		// for the loads that waited for the deletion, however it ended
+		return nil, ErrLocked
+	}
 
 	statusErr := s.checkStatus(ctx, id)
 	if statusErr != nil {
@@ -581,16 +592,36 @@ func (s *storageService) DumpStorage(ctx context.Context, id string, do func(pat
 	return do(tempDir)
 }
 
-func (s *storageService) DeleteSpaceStorage(ctx context.Context, spaceId string) error {
-	db, err := s.get(ctx, spaceId)
-	if err == nil {
-		db.Close()
+// DeleteSpaceStorage deletes inside a cache load that fails: it excludes other
+// loads and leaves no container with a closed db in the cache.
+func (s *storageService) DeleteSpaceStorage(ctx context.Context, spaceId string, status SpaceStatus) (closed bool, err error) {
+	var called bool
+	deleteCtx := context.WithValue(ctx, deleteKeyVal, func() {
+		called = true
+		if s.onDeleteStorage != nil {
+			s.onDeleteStorage(ctx, spaceId)
+		}
+		if err = os.RemoveAll(s.StoreDir(spaceId)); err != nil {
+			return
+		}
+		// the data is gone: an ended ctx must not leave the space loadable
+		err = s.indexStorage.SetSpaceStatus(context.WithoutCancel(ctx), spaceId, status, "")
+	})
+	for ctx.Err() == nil {
+		_, getErr := s.cache.Get(deleteCtx, spaceId)
+		if called {
+			return true, err
+		}
+		if getErr == nil {
+			// the db is open: close it and take the free entry
+			closed = true
+			_, getErr = s.cache.Remove(ctx, spaceId)
+		}
+		if errors.Is(getErr, ocache.ErrClosed) {
+			return closed, getErr
+		}
 	}
-	spacePath := s.StoreDir(spaceId)
-	if s.onDeleteStorage != nil {
-		s.onDeleteStorage(ctx, spaceId)
-	}
-	return os.RemoveAll(spacePath)
+	return closed, ctx.Err()
 }
 
 func (s *storageService) AllSpaceIds() (ids []string, err error) {

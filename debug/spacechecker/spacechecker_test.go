@@ -1,12 +1,19 @@
 package spacechecker
 
 import (
+	"context"
 	"testing"
 
+	"github.com/anyproto/any-sync/coordinator/coordinatorclient/mock_coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
+	"github.com/anyproto/any-sync-node/nodespace/mock_nodespace"
 	"github.com/anyproto/any-sync-node/nodestorage"
+	"github.com/anyproto/any-sync-node/nodestorage/mock_nodestorage"
 )
 
 func TestLocalStatusString(t *testing.T) {
@@ -63,4 +70,29 @@ func TestValidate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFix_Removed(t *testing.T) {
+	const spaceId = "space.1"
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	storage := mock_nodestorage.NewMockNodeStorage(ctrl)
+	index := mock_nodestorage.NewMockIndexStorage(ctrl)
+	spaces := mock_nodespace.NewMockService(ctrl)
+	coord := mock_coordinatorclient.NewMockCoordinatorClient(ctrl)
+	conf := mock_nodeconf.NewMockService(ctrl)
+	s := &spaceChecker{storageService: storage, spaceService: spaces, coordClient: coord, nodeConf: conf}
+
+	storage.EXPECT().IndexStorage().Return(index).AnyTimes()
+	storage.EXPECT().StoreDir(spaceId).Return(t.TempDir()).AnyTimes()
+	index.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusOk}, nil)
+	conf.EXPECT().IsResponsible(spaceId).Return(true)
+	coord.EXPECT().StatusCheck(gomock.Any(), spaceId).Return(&coordinatorproto.SpaceStatusPayload{
+		Status: coordinatorproto.SpaceStatus_SpaceStatusDeleted,
+	}, nil)
+	storage.EXPECT().DeleteSpaceStorage(gomock.Any(), spaceId, nodestorage.SpaceStatusRemove).Return(true, nil)
+	spaces.EXPECT().EvictSpace(spaceId)
+	res, err := s.Fix(ctx, spaceId)
+	require.NoError(t, err)
+	assert.True(t, res.IsFixed)
 }

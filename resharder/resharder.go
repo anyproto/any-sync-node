@@ -16,7 +16,7 @@ import (
 
 	"github.com/anyproto/any-sync-node/archive"
 	"github.com/anyproto/any-sync-node/archive/archivestore"
-	"github.com/anyproto/any-sync-node/nodehead"
+	"github.com/anyproto/any-sync-node/nodespace"
 	"github.com/anyproto/any-sync-node/nodestorage"
 	"github.com/anyproto/any-sync-node/nodesync/hotsync"
 	"github.com/anyproto/any-sync-node/nodesync/nodesyncproto"
@@ -61,11 +61,11 @@ type Config struct {
 type resharder struct {
 	nodeConf     nodeconf.Service
 	storage      nodestorage.NodeStorage
-	nodeHead     nodehead.NodeHead
 	archive      archive.Archive
 	archiveStore archivestore.ArchiveStore
 	pool         pool.Pool
 	hotSync      hotsync.HotSync
+	spaceService nodespace.Service
 	conf         Config
 
 	trigger      chan struct{}
@@ -81,11 +81,11 @@ type resharder struct {
 func (r *resharder) Init(a *app.App) (err error) {
 	r.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
 	r.storage = a.MustComponent(nodestorage.CName).(nodestorage.NodeStorage)
-	r.nodeHead = a.MustComponent(nodehead.CName).(nodehead.NodeHead)
 	r.archive = a.MustComponent(archive.CName).(archive.Archive)
 	r.archiveStore = a.MustComponent(archivestore.CName).(archivestore.ArchiveStore)
 	r.pool = a.MustComponent(pool.CName).(pool.Pool)
 	r.hotSync = a.MustComponent(hotsync.CName).(hotsync.HotSync)
+	r.spaceService = a.MustComponent(nodespace.CName).(nodespace.Service)
 	if g, ok := a.Component("config").(configGetter); ok {
 		r.conf = g.GetResharder()
 	}
@@ -398,26 +398,34 @@ func (r *resharder) drainSpace(spaceId string) (ok bool, err error) {
 }
 
 func (r *resharder) deleteLocal(ctx context.Context, spaceId string, entry nodestorage.SpaceStatusEntry) (err error) {
-	// delete data first, status marker last: a crash in between leaves the
-	// space a drain candidate and the next cycle finishes the job
-	if r.storage.SpaceExists(spaceId) {
-		if err = r.storage.DeleteSpaceStorage(ctx, spaceId); err != nil {
-			return
-		}
-	} else {
-		if err = r.nodeHead.DeleteHeads(spaceId); err != nil {
-			log.Warn("drain: can't delete heads", zap.String("spaceId", spaceId), zap.Error(err))
-			err = nil
-		}
+	// the status is written last: a crash before it leaves the space a drain
+	// candidate and the next cycle finishes the job. An archived space keeps the
+	// status until its object is gone, so that no other object is adopted in the
+	// meantime.
+	archived := entry.Status == nodestorage.SpaceStatusArchived
+	if archived {
+		r.deleteObject(ctx, spaceId)
 	}
-	if dErr := r.archiveStore.Delete(ctx, spaceId); dErr != nil && !errors.Is(dErr, archivestore.ErrNotFound) {
-		log.Warn("drain: can't delete archive object", zap.String("spaceId", spaceId), zap.Error(dErr))
+	closed, err := r.storage.DeleteSpaceStorage(ctx, spaceId, nodestorage.SpaceStatusMoved)
+	if closed {
+		// a loaded space would be used without its db, also after the node
+		// adopts it again
+		r.spaceService.EvictSpace(spaceId)
 	}
-	if err = r.storage.IndexStorage().SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusMoved, ""); err != nil {
+	if err != nil {
 		return
+	}
+	if !archived {
+		r.deleteObject(ctx, spaceId)
 	}
 	log.Info("space handed off and deleted locally", zap.String("spaceId", spaceId))
 	return
+}
+
+func (r *resharder) deleteObject(ctx context.Context, spaceId string) {
+	if err := r.archiveStore.Delete(ctx, spaceId); err != nil && !errors.Is(err, archivestore.ErrNotFound) {
+		log.Warn("drain: can't delete archive object", zap.String("spaceId", spaceId), zap.Error(err))
+	}
 }
 
 func (r *resharder) adopt(ctx context.Context, peerId string, req *nodesyncproto.AdoptArchiveRequest) (resp *nodesyncproto.AdoptArchiveResponse, err error) {

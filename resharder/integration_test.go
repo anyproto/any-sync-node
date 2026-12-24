@@ -29,6 +29,8 @@ import (
 	"github.com/anyproto/any-sync-node/archive/archivestore"
 	"github.com/anyproto/any-sync-node/nodehead"
 	"github.com/anyproto/any-sync-node/nodehead/mock_nodehead"
+	"github.com/anyproto/any-sync-node/nodespace"
+	"github.com/anyproto/any-sync-node/nodespace/mock_nodespace"
 	"github.com/anyproto/any-sync-node/nodestorage"
 	"github.com/anyproto/any-sync-node/nodesync/hotsync"
 	"github.com/anyproto/any-sync-node/nodesync/hotsync/mock_hotsync"
@@ -190,6 +192,9 @@ func newTestNode(t *testing.T, name string, bucket *memBucket) *testNode {
 	anymock.ExpectComp(hotSync.EXPECT(), hotsync.CName)
 	hotSync.EXPECT().SetMetric(gomock.Any(), gomock.Any()).AnyTimes()
 	hotSync.EXPECT().UpdateQueue(gomock.Any()).AnyTimes()
+	spaceService := mock_nodespace.NewMockService(ctrl)
+	anymock.ExpectComp(spaceService.EXPECT(), nodespace.CName)
+	spaceService.EXPECT().EvictSpace(gomock.Any()).AnyTimes()
 	n.nodeConf.EXPECT().ObserveChanges(gomock.Any())
 	n.nodeConf.EXPECT().Configuration().AnyTimes().Return(nodeconf.Configuration{Epoch: 1})
 
@@ -201,6 +206,7 @@ func newTestNode(t *testing.T, name string, bucket *memBucket) *testNode {
 		Register(n.nodeHead).
 		Register(n.nodeConf).
 		Register(hotSync).
+		Register(spaceService).
 		Register(rpctest.NewTestPool()).
 		Register(n.adopter).
 		Register(n.resharder)

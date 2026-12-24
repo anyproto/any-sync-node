@@ -75,17 +75,18 @@ func (mr *MockNodeStorageMockRecorder) CreateSpaceStorage(ctx, payload any) *gom
 }
 
 // DeleteSpaceStorage mocks base method.
-func (m *MockNodeStorage) DeleteSpaceStorage(ctx context.Context, spaceId string) error {
+func (m *MockNodeStorage) DeleteSpaceStorage(ctx context.Context, spaceId string, status nodestorage.SpaceStatus) (bool, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "DeleteSpaceStorage", ctx, spaceId)
-	ret0, _ := ret[0].(error)
-	return ret0
+	ret := m.ctrl.Call(m, "DeleteSpaceStorage", ctx, spaceId, status)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
 }
 
 // DeleteSpaceStorage indicates an expected call of DeleteSpaceStorage.
-func (mr *MockNodeStorageMockRecorder) DeleteSpaceStorage(ctx, spaceId any) *gomock.Call {
+func (mr *MockNodeStorageMockRecorder) DeleteSpaceStorage(ctx, spaceId, status any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteSpaceStorage", reflect.TypeOf((*MockNodeStorage)(nil).DeleteSpaceStorage), ctx, spaceId)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteSpaceStorage", reflect.TypeOf((*MockNodeStorage)(nil).DeleteSpaceStorage), ctx, spaceId, status)
 }
 
 // DiskGen mocks base method.
