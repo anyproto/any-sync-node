@@ -76,9 +76,11 @@ type NodeStorage interface {
 	OnWriteHash(onWrite func(ctx context.Context, spaceId, hash string))
 	StoreDir(spaceId string) (path string)
 	// DeleteSpaceStorage closes the space db, removes its directory and writes
-	// the final status. Nobody can open or create the space in between. A loaded
-	// space is not unloaded: when closed is true, also with an error, its db is
-	// gone and the caller evicts it.
+	// the final status. Nobody can open or create the space between the last two.
+	// SpaceStatusMoved replaces only Ok: the caller writes it over another status
+	// when the archive object is gone too.
+	// A loaded space is not unloaded: when closed is true, also with an error, it
+	// has no open db anymore and the caller evicts it.
 	DeleteSpaceStorage(ctx context.Context, spaceId string, status SpaceStatus) (closed bool, err error)
 	ForceRemove(id string) (err error)
 	GetStats(ctx context.Context, id string, treeTop int) (spaceStats SpaceStats, err error)
@@ -605,7 +607,15 @@ func (s *storageService) DeleteSpaceStorage(ctx context.Context, spaceId string,
 			return
 		}
 		// the data is gone: an ended ctx must not leave the space loadable
-		err = s.indexStorage.SetSpaceStatus(context.WithoutCancel(ctx), spaceId, status, "")
+		ctx := context.WithoutCancel(ctx)
+		if status == SpaceStatusMoved {
+			// read here: an archiver or a restore may have ended just now
+			var cur SpaceStatus
+			if cur, err = s.indexStorage.SpaceStatus(ctx, spaceId); err != nil || cur != SpaceStatusOk {
+				return
+			}
+		}
+		err = s.indexStorage.SetSpaceStatus(ctx, spaceId, status, "")
 	})
 	for ctx.Err() == nil {
 		_, getErr := s.cache.Get(deleteCtx, spaceId)
@@ -614,8 +624,9 @@ func (s *storageService) DeleteSpaceStorage(ctx context.Context, spaceId string,
 		}
 		if getErr == nil {
 			// the db is open: close it and take the free entry
-			closed = true
-			_, getErr = s.cache.Remove(ctx, spaceId)
+			var removed bool
+			removed, getErr = s.cache.Remove(ctx, spaceId)
+			closed = closed || removed
 		}
 		if errors.Is(getErr, ocache.ErrClosed) {
 			return closed, getErr

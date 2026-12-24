@@ -721,6 +721,23 @@ func TestStorageService_DeleteSpaceStorage_Exclusive(t *testing.T) {
 		// the cache repeats the load for the waiter then: the status refuses it
 		require.ErrorIs(t, <-waiter, spacestorage.ErrSpaceStorageMissing)
 	})
+	run("moved keeps the status of an archiver that ended just before", func(t *testing.T, ss *storageService) {
+		deleted := make(chan error, 1)
+		require.ErrorIs(t, ss.TryLockAndDo(ctx, spaceId, func() error {
+			go func() {
+				_, err := ss.DeleteSpaceStorage(ctx, spaceId, SpaceStatusMoved)
+				deleted <- err
+			}()
+			synctest.Wait()
+			require.NoError(t, ss.indexStorage.SetSpaceStatus(ctx, spaceId, SpaceStatusArchived, ""))
+			return errNotDone
+		}), errNotDone)
+		require.NoError(t, <-deleted)
+		require.NoDirExists(t, ss.StoreDir(spaceId))
+		status, err := ss.indexStorage.SpaceStatus(ctx, spaceId)
+		require.NoError(t, err)
+		require.Equal(t, SpaceStatusArchived, status)
+	})
 	run("a load that fails is waited out", func(t *testing.T, ss *storageService) {
 		deleted := make(chan error, 1)
 		require.ErrorIs(t, ss.TryLockAndDo(ctx, spaceId, func() error {

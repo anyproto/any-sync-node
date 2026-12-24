@@ -77,7 +77,7 @@ func TestResharder_DrainSpace(t *testing.T) {
 		fx.adoptResponses["p3"] = respDiverged()
 		// heads recheck before deletion
 		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(archivedEntry(), nil)
-		fx.expectDeleteLocal(nodestorage.SpaceStatusArchived)
+		fx.expectDeleteLocal()
 
 		ok, err := fx.drainSpace(spaceId)
 		require.NoError(t, err)
@@ -98,7 +98,7 @@ func TestResharder_DrainSpace(t *testing.T) {
 		fx.adoptResponses["p2"] = respOk()
 		// heads recheck
 		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(okEntry(), nil)
-		fx.expectDeleteLocal(nodestorage.SpaceStatusOk)
+		fx.expectDeleteLocal()
 
 		ok, err := fx.drainSpace(spaceId)
 		require.NoError(t, err)
@@ -115,6 +115,7 @@ func TestResharder_DrainSpace(t *testing.T) {
 				// the space would be used without its db
 				fx.spaceService.EXPECT().EvictSpace(spaceId)
 			}
+			// the object and the status stay
 			require.ErrorIs(t, fx.deleteLocal(ctx, spaceId, okEntry()), statusErr)
 		}
 	})
@@ -142,7 +143,7 @@ func TestResharder_DrainSpace(t *testing.T) {
 		fx.archiveStore.EXPECT().Key(spaceId).Return("me/" + spaceId)
 		fx.nodeConf.EXPECT().NodeIds(spaceId).Return([]string{"p1", "p2", "p3"})
 		fx.adoptErrors["p1"] = nodesyncproto.ErrSpaceDeleted
-		fx.expectDeleteLocal(nodestorage.SpaceStatusArchived)
+		fx.expectDeleteLocal()
 
 		ok, err := fx.drainSpace(spaceId)
 		require.NoError(t, err)
@@ -287,17 +288,15 @@ func newFixture(t *testing.T) *fixture {
 	return fx
 }
 
-// expectDeleteLocal expects the deletion of the local copy. The object of an
-// archived space goes first.
-func (fx *fixture) expectDeleteLocal(status nodestorage.SpaceStatus) {
-	storage := fx.storage.EXPECT().DeleteSpaceStorage(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved).Return(true, nil)
-	object := fx.archiveStore.EXPECT().Delete(gomock.Any(), spaceId).Return(nil)
-	if status == nodestorage.SpaceStatusArchived {
-		gomock.InOrder(object, storage)
-	} else {
-		gomock.InOrder(storage, object)
-	}
-	fx.spaceService.EXPECT().EvictSpace(spaceId)
+// expectDeleteLocal expects the deletion of the local copy, then of the object,
+// and the status at the end.
+func (fx *fixture) expectDeleteLocal() {
+	gomock.InOrder(
+		fx.storage.EXPECT().DeleteSpaceStorage(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved).Return(true, nil),
+		fx.spaceService.EXPECT().EvictSpace(spaceId),
+		fx.archiveStore.EXPECT().Delete(gomock.Any(), spaceId).Return(nil),
+		fx.indexStorage.EXPECT().SetSpaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved, "").Return(nil),
+	)
 }
 
 func confWithTreeNodes(epoch uint64, addrSuffix string, peerIds ...string) nodeconf.Configuration {

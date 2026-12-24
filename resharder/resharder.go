@@ -398,15 +398,12 @@ func (r *resharder) drainSpace(spaceId string) (ok bool, err error) {
 }
 
 func (r *resharder) deleteLocal(ctx context.Context, spaceId string, entry nodestorage.SpaceStatusEntry) (err error) {
-	// Moved is written right after the data is removed: a crash before it leaves
-	// the space a drain candidate and the next cycle finishes the job. An archived
-	// space keeps its status until its object is gone, so that no other object is
-	// adopted in the meantime. The object of any other space goes after Moved: no
-	// cycle comes back for it, the archive sweeper collects what is left.
-	archived := entry.Status == nodestorage.SpaceStatusArchived
-	if archived {
-		r.deleteObject(ctx, spaceId)
-	}
+	// the local copy goes first: once the object is gone, the node may adopt the
+	// space again and restore it. An Ok space is Moved together with its data, or
+	// it would be loaded again without them. Any other status stays until the
+	// object is gone, so that no other object is adopted in the meantime. A crash
+	// leaves a drain candidate for the next cycle, or only the object of a Moved
+	// space, which the archive sweeper collects.
 	closed, err := r.storage.DeleteSpaceStorage(ctx, spaceId, nodestorage.SpaceStatusMoved)
 	if closed {
 		// a loaded space would be used without its db, also after the node
@@ -416,17 +413,14 @@ func (r *resharder) deleteLocal(ctx context.Context, spaceId string, entry nodes
 	if err != nil {
 		return
 	}
-	if !archived {
-		r.deleteObject(ctx, spaceId)
+	if dErr := r.archiveStore.Delete(ctx, spaceId); dErr != nil && !errors.Is(dErr, archivestore.ErrNotFound) {
+		log.Warn("drain: can't delete archive object", zap.String("spaceId", spaceId), zap.Error(dErr))
+	}
+	if err = r.storage.IndexStorage().SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusMoved, ""); err != nil {
+		return
 	}
 	log.Info("space handed off and deleted locally", zap.String("spaceId", spaceId))
 	return
-}
-
-func (r *resharder) deleteObject(ctx context.Context, spaceId string) {
-	if err := r.archiveStore.Delete(ctx, spaceId); err != nil && !errors.Is(err, archivestore.ErrNotFound) {
-		log.Warn("drain: can't delete archive object", zap.String("spaceId", spaceId), zap.Error(err))
-	}
 }
 
 func (r *resharder) adopt(ctx context.Context, peerId string, req *nodesyncproto.AdoptArchiveRequest) (resp *nodesyncproto.AdoptArchiveResponse, err error) {

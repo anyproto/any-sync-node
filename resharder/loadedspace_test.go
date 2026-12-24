@@ -52,11 +52,11 @@ import (
 // goes away: the node runs the real space service, tree cache and deleter.
 func TestScenario_LoadedSpace(t *testing.T) {
 	t.Run("handed off, adopted back and handed off again", func(t *testing.T) {
-		net := newScenarioNet(t, "B", "C", "D", "E", "F")
+		net := newScenarioNet(t, "B", "C", "D", "E", "F", "G")
 		node := net.addLoadedNode(t, "A")
 		net.setTreeNodes(1, "A", "B", "C")
 		space := node.createSpace(t)
-		node.writeSpace(t, space)
+		hash := node.writeSpace(t, space)
 
 		// A leaves: the space is handed off while it is loaded
 		net.setTreeNodes(2, "B", "C", "D")
@@ -65,31 +65,23 @@ func TestScenario_LoadedSpace(t *testing.T) {
 		assert.False(t, node.storage.SpaceExists(space.id))
 		node.requireEvicted(t)
 
-		// D restores the space, so it hands back a live one
-		net.nodes["D"].requireStatus(t, space.id, nodestorage.SpaceStatusOk)
+		// the owners restore the space, so D hands back a live one
+		net.requireRestored(t, space.id, hash, "B", "C", "D")
 
 		// A returns: D hands the space back
 		net.setTreeNodes(3, "A", "B", "C")
-		require.Eventually(t, func() bool {
-			net.nodes["D"].resharder.drainCycle()
-			status, err := net.nodes["D"].storage.IndexStorage().SpaceStatus(ctx, space.id)
-			return err == nil && status == nodestorage.SpaceStatusMoved
-		}, time.Second*10, time.Millisecond*20)
+		net.nodes["D"].resharder.drainCycle()
+		net.nodes["D"].requireStatus(t, space.id, nodestorage.SpaceStatusMoved)
 		node.requireStatus(t, space.id, nodestorage.SpaceStatusOk)
-		hash := node.writeSpace(t, space)
+		hash = node.writeSpace(t, space)
 
 		// A leaves again, for nodes that have no copy: the second drain finishes too
-		net.setTreeNodes(4, "D", "E", "F")
+		net.setTreeNodes(4, "E", "F", "G")
 		node.resharder.drainCycle()
 		node.requireStatus(t, space.id, nodestorage.SpaceStatusMoved)
 		node.requireEvicted(t)
 		// the new owners have the new change
-		st, err := net.nodes["D"].storage.WaitSpaceStorage(ctx, space.id)
-		require.NoError(t, err)
-		defer st.Close(ctx)
-		state, err := st.StateStorage().GetState(ctx)
-		require.NoError(t, err)
-		assert.Equal(t, hash, state.NewHash)
+		net.requireRestored(t, space.id, hash, "E", "F", "G")
 	})
 	t.Run("deleted through the deletion log", func(t *testing.T) {
 		net := newScenarioNet(t, "B", "C")
@@ -273,6 +265,26 @@ func (n *loadedNode) requireEvicted(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return n.spaces.Cache().Len() == 0
 	}, time.Second*5, time.Millisecond*10, "a space without its store must not stay loaded")
+}
+
+// requireRestored waits until the nodes restored the space eagerly and checks
+// the hash in their dbs. A restore in flight would outlive the test.
+func (net *scenarioNet) requireRestored(t *testing.T, spaceId, hash string, names ...string) {
+	for _, name := range names {
+		storage := net.nodes[name].storage
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			// a missing entry is an error here, but Ok in SpaceStatus
+			entry, err := storage.IndexStorage().SpaceStatusEntry(ctx, spaceId)
+			require.NoError(c, err)
+			require.Equal(c, nodestorage.SpaceStatusOk, entry.Status)
+		}, time.Second*5, time.Millisecond*10, name)
+		st, err := storage.WaitSpaceStorage(ctx, spaceId)
+		require.NoError(t, err)
+		state, err := st.StateStorage().GetState(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, hash, state.NewHash, name)
+		require.NoError(t, st.Close(ctx))
+	}
 }
 
 func (n *testNode) requireStatus(t *testing.T, spaceId string, want nodestorage.SpaceStatus) {
