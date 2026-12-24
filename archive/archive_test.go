@@ -1,7 +1,10 @@
 package archive
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -79,6 +82,25 @@ func TestArchive_Archive(t *testing.T) {
 	coll, err := db.GetCollectionNames(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"test"}, coll)
+}
+
+func TestArchive_Restore_notOnDisk(t *testing.T) {
+	fx := newFixture(t)
+	const spaceId = "space.id"
+	spaceDir := t.TempDir()
+	fx.storage.EXPECT().StoreDir(spaceId).Return(spaceDir).AnyTimes()
+	fx.archiveStore.EXPECT().Get(ctx, spaceId).DoAndReturn(func(context.Context, string) (io.ReadCloser, error) {
+		var object bytes.Buffer
+		gw := gzip.NewWriter(&object)
+		_, err := gw.Write([]byte("store"))
+		return io.NopCloser(&object), errors.Join(err, gw.Close())
+	})
+	// the null device takes every write, but can't be synced
+	require.NoError(t, os.Symlink(os.DevNull, filepath.Join(spaceDir, "store.db")))
+
+	// the space stays archived: the mock expects no SetSpaceStatus
+	require.ErrorContains(t, fx.Restore(ctx, spaceId), "sync "+filepath.Join(spaceDir, "store.db"))
+	require.NoDirExists(t, spaceDir)
 }
 
 type fixture struct {
