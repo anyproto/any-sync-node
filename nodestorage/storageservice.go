@@ -22,6 +22,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/util/slice"
+	"github.com/anyproto/go-sqlite"
 	"go.uber.org/zap"
 )
 
@@ -34,6 +35,8 @@ var (
 	ErrSpaceIdIsEmpty          = errors.New("space id is empty")
 	ErrDoesntSupportSpaceStats = errors.New("doesn't support nodestorage.ObjectSpaceStats")
 	ErrDeleted                 = errors.New("space storage deleted")
+
+	errNoCollections = errors.New("store has no collections")
 )
 
 func New() NodeStorage {
@@ -319,21 +322,17 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 	} else {
 		info = debugInfoIsOpen
 	}
-	// we assume that the database is not empty
 	db, err := s.openDb(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, s.dropIfDamaged(ctx, id, err)
 	}
 	collNames, err := db.GetCollectionNames(ctx)
-	if err != nil {
-		// a failed read doesn't mean the store is empty: the ctx may just be cancelled
-		_ = db.Close()
-		return nil, err
+	if err == nil && len(collNames) == 0 {
+		err = errNoCollections
 	}
-	if len(collNames) == 0 {
+	if err != nil {
 		_ = db.Close()
-		_ = os.RemoveAll(s.StoreDir(id))
-		return nil, spacestorage.ErrSpaceStorageMissing
+		return nil, s.dropIfDamaged(ctx, id, err)
 	}
 	cont = newStorageContainer(db, id)
 
@@ -344,6 +343,39 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 		}
 	}
 	return cont, nil
+}
+
+// isDamaged reports whether err proves that a store can't be used. Any other
+// error can be temporary, for example when the ctx was cancelled.
+func isDamaged(err error) bool {
+	switch sqlite.ErrCode(err).ToPrimary() {
+	case sqlite.ResultCorrupt, sqlite.ResultNotADB:
+		return true
+	}
+	return errors.Is(err, errNoCollections)
+}
+
+// dropIfDamaged moves a damaged store to the quarantine and returns
+// ErrSpaceStorageMissing: node sync then pulls the space from another owner, or
+// a client pushes it. The index goes first, because with it the node would still
+// look in sync. If that fails, the store stays and the next open tries again.
+// Any other cause is returned as it is.
+func (s *storageService) dropIfDamaged(ctx context.Context, id string, cause error) error {
+	if !isDamaged(cause) {
+		return cause
+	}
+	if err := s.indexStorage.Unindex(ctx, id); err != nil {
+		return fmt.Errorf("%w; can't unindex the damaged store: %w", cause, err)
+	}
+	if s.onDeleteStorage != nil {
+		s.onDeleteStorage(ctx, id)
+	}
+	quarantinePath, err := s.moveToQuarantine(id)
+	if err != nil {
+		return fmt.Errorf("%w; can't quarantine the damaged store: %w", cause, err)
+	}
+	log.Error("damaged space store quarantined", zap.String("spaceId", id), zap.String("path", quarantinePath), zap.Error(cause))
+	return spacestorage.ErrSpaceStorageMissing
 }
 
 func (s *storageService) get(ctx context.Context, id string) (container *storageContainer, err error) {
@@ -509,18 +541,23 @@ func (s *storageService) QuarantineSpace(ctx context.Context, spaceId string) (q
 	if err = s.ForceRemove(spaceId); err != nil {
 		return
 	}
-	quarantineDir := filepath.Join(s.rootPath, ".quarantine")
-	if err = os.MkdirAll(quarantineDir, 0o755); err != nil {
-		return
-	}
-	quarantinePath = filepath.Join(quarantineDir, fmt.Sprintf("%s-%d", spaceId, time.Now().UnixNano()))
-	if err = os.Rename(s.StoreDir(spaceId), quarantinePath); err != nil {
+	if quarantinePath, err = s.moveToQuarantine(spaceId); err != nil {
 		return
 	}
 	if s.onDeleteStorage != nil {
 		s.onDeleteStorage(ctx, spaceId)
 	}
 	return
+}
+
+// moveToQuarantine moves the store directory of a space aside; its db must be closed.
+func (s *storageService) moveToQuarantine(spaceId string) (quarantinePath string, err error) {
+	quarantineDir := filepath.Join(s.rootPath, ".quarantine")
+	if err = os.MkdirAll(quarantineDir, 0o755); err != nil {
+		return
+	}
+	quarantinePath = filepath.Join(quarantineDir, fmt.Sprintf("%s-%d", spaceId, time.Now().UnixNano()))
+	return quarantinePath, os.Rename(s.StoreDir(spaceId), quarantinePath)
 }
 
 func (s *storageService) ForceRemove(id string) (err error) {

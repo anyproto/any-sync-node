@@ -536,6 +536,20 @@ func (mr *MockIndexStorageMockRecorder) SpaceStatusEntry(ctx, spaceId any) *gomo
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SpaceStatusEntry", reflect.TypeOf((*MockIndexStorage)(nil).SpaceStatusEntry), ctx, spaceId)
 }
 
+// Unindex mocks base method.
+func (m *MockIndexStorage) Unindex(ctx context.Context, spaceId string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Unindex", ctx, spaceId)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Unindex indicates an expected call of Unindex.
+func (mr *MockIndexStorageMockRecorder) Unindex(ctx, spaceId any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Unindex", reflect.TypeOf((*MockIndexStorage)(nil).Unindex), ctx, spaceId)
+}
+
 // UpdateHash mocks base method.
 func (m *MockIndexStorage) UpdateHash(ctx context.Context, updates ...nodestorage.SpaceUpdate) error {
 	m.ctrl.T.Helper()

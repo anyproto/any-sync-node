@@ -54,6 +54,22 @@ func TestRepairer_RepairSpace(t *testing.T) {
 		assert.Equal(t, uint32(1), fx.stat.quarantined.Load())
 		assert.Equal(t, uint32(1), fx.stat.repaired.Load())
 	})
+	t.Run("cancelled: the db stays", func(t *testing.T) {
+		fx := newFixture(t)
+		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusError, NewHash: "someHash"}, nil)
+		fx.indexStorage.EXPECT().SetSpaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusOk, "").Return(nil)
+		fx.storage.EXPECT().SpaceExists(spaceId).Return(true)
+		// what sqlite returns for a cancelled ctx
+		interrupted := errors.New("sqlite: step: interrupted")
+		fx.storage.EXPECT().IndexSpace(gomock.Any(), spaceId, true).DoAndReturn(func(context.Context, string, bool) error {
+			fx.runCtxCancel()
+			return interrupted
+		})
+		fx.indexStorage.EXPECT().SetSpaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusError, "").DoAndReturn(
+			func(ctx context.Context, _ string, _ nodestorage.SpaceStatus, _ string) error { return ctx.Err() })
+
+		assert.ErrorIs(t, fx.repairSpace(spaceId), interrupted)
+	})
 	t.Run("missing data pulled without quarantine", func(t *testing.T) {
 		fx := newFixture(t)
 		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusError, NewHash: "someHash"}, nil)

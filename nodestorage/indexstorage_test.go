@@ -203,6 +203,40 @@ func TestIndexStorage_MarkError(t *testing.T) {
 	assert.Equal(t, SpaceStatusError, status)
 }
 
+func TestIndexStorage_Unindex(t *testing.T) {
+	fx, err := createTestIndexStorage(ctx, t.TempDir())
+	require.NoError(t, err)
+	defer fx.Close()
+	hashes := func() (res map[string]string) {
+		res = map[string]string{}
+		require.NoError(t, fx.ReadHashes(ctx, func(update SpaceUpdate) (bool, error) {
+			res[update.SpaceId] = update.NewHash
+			return true, nil
+		}))
+		return
+	}
+
+	require.NoError(t, fx.Unindex(ctx, "unknown"))
+	require.NoError(t, fx.UpdateHash(ctx, SpaceUpdate{SpaceId: "space1", NewHash: "hash"}))
+	require.NoError(t, fx.Unindex(ctx, "space1"))
+	assert.Empty(t, hashes())
+	// a new copy must not be refused
+	status, err := fx.SpaceStatus(ctx, "space1")
+	require.NoError(t, err)
+	assert.Equal(t, SpaceStatusOk, status)
+
+	require.NoError(t, fx.UpdateHash(ctx, SpaceUpdate{SpaceId: "space1", NewHash: "newHash"}))
+	assert.Equal(t, map[string]string{"space1": "newHash"}, hashes())
+
+	for _, other := range []SpaceStatus{SpaceStatusRemove, SpaceStatusRemovePrepare, SpaceStatusArchived, SpaceStatusError} {
+		require.NoError(t, fx.SetSpaceStatus(ctx, "space1", other, ""))
+		require.Error(t, fx.Unindex(ctx, "space1"))
+		status, err = fx.SpaceStatus(ctx, "space1")
+		require.NoError(t, err)
+		assert.Equal(t, other, status)
+	}
+}
+
 func createTestIndexStorage(ctx context.Context, tempDir string) (IndexStorage, error) {
 	dbPath := filepath.Join(tempDir, "test_index")
 	err := os.MkdirAll(dbPath, 0755)

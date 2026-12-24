@@ -7,6 +7,7 @@ import (
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
@@ -173,18 +174,26 @@ func (r *repairer) repairSpace(spaceId string) (err error) {
 	if r.storage.SpaceExists(spaceId) {
 		// the error may have been transient (e.g. a failed archive upload):
 		// if the db opens and indexes fine, the space is healthy in place
-		if ipErr := r.storage.IndexSpace(ctx, spaceId, true); ipErr == nil {
+		ipErr := r.storage.IndexSpace(ctx, spaceId, true)
+		if ipErr == nil {
 			log.Info("space repaired in place", zap.String("spaceId", spaceId))
 			r.stat.repairedInPlace.Add(1)
 			return nil
 		}
-		// genuinely broken: park the data for the operator and pull a fresh copy
-		quarantinePath, qErr := r.storage.QuarantineSpace(ctx, spaceId)
-		if qErr != nil {
-			return qErr
+		if ctx.Err() != nil {
+			// cancelled: that says nothing about the db
+			return ipErr
+		}
+		// genuinely broken: park the data for the operator and pull a fresh copy.
+		// A damaged db is in quarantine already since it was opened
+		if !errors.Is(ipErr, spacestorage.ErrSpaceStorageMissing) {
+			quarantinePath, qErr := r.storage.QuarantineSpace(ctx, spaceId)
+			if qErr != nil {
+				return qErr
+			}
+			log.Warn("corrupted space quarantined", zap.String("spaceId", spaceId), zap.String("path", quarantinePath))
 		}
 		r.stat.quarantined.Add(1)
-		log.Warn("corrupted space quarantined", zap.String("spaceId", spaceId), zap.String("path", quarantinePath))
 	}
 
 	// pull a valid copy from a responsible neighbor

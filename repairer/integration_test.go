@@ -47,6 +47,23 @@ func TestIntegration_RepairFlows(t *testing.T) {
 		assert.Contains(t, quarantined[0].Name(), spaceId)
 		fx.assertRepairedOnA(t, spaceId)
 	})
+	t.Run("corrupted db, no copy elsewhere: keep Error", func(t *testing.T) {
+		fx := newIntFixture(t)
+		const spaceId = "only.here"
+		fx.corruptSpaceOnA(t, spaceId)
+
+		// the second cycle must not take it for a space that never existed
+		for range 2 {
+			require.ErrorIs(t, fx.repairerA.repairSpace(spaceId), errNoValidCopy)
+			entry, err := fx.storageA.IndexStorage().SpaceStatusEntry(ctx, spaceId)
+			require.NoError(t, err)
+			assert.Equal(t, nodestorage.SpaceStatusError, entry.Status)
+			assert.Equal(t, "corrupt", entry.NewHash)
+		}
+		quarantined, err := os.ReadDir(filepath.Join(fx.dirA, ".quarantine"))
+		require.NoError(t, err)
+		require.Len(t, quarantined, 1)
+	})
 	t.Run("missing db file: pulled from neighbor", func(t *testing.T) {
 		fx := newIntFixture(t)
 		spaceId := fx.genSpaceOnB(t)
