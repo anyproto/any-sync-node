@@ -22,6 +22,9 @@ import (
 
 var errAccessDenied = errors.New("access denied")
 
+// addSpaceAttempts limits how often a push tries to get its space, as it can join a load of another request each time
+const addSpaceAttempts = 10
+
 type rpcHandler struct {
 	s *service
 }
@@ -255,12 +258,22 @@ func (r *rpcHandler) SpacePush(ctx context.Context, req *spacesyncproto.SpacePus
 		SpaceSettingsId:      req.Payload.GetSpaceSettingsPayloadId(),
 	}
 	ctx = context.WithValue(ctx, commonspace.AddSpaceCtxKey, description)
-	// calling GetSpace to add space inside the cache, so we this action would be synchronised
-	_, err = r.s.GetSpace(ctx, description.SpaceHeader.GetId())
-	if err != nil {
+	if err = r.addSpace(ctx, description.SpaceHeader.GetId()); err != nil {
 		return
 	}
 	resp = &spacesyncproto.SpacePushResponse{}
+	return
+}
+
+// addSpace gets the space through the cache, which creates it from the description in ctx.
+// A push that joins a failing load of another request, as a head update, gets the bare ErrSpaceMissing and tries again.
+// A load with a description never fails with it.
+func (r *rpcHandler) addSpace(ctx context.Context, spaceId string) (err error) {
+	for range addSpaceAttempts {
+		if _, err = r.s.GetSpace(ctx, spaceId); err != spacesyncproto.ErrSpaceMissing || ctx.Err() != nil {
+			return
+		}
+	}
 	return
 }
 
