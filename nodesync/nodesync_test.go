@@ -82,6 +82,8 @@ func TestNodeSync_Sync(t *testing.T) {
 				Head: "versionB",
 			}, ldiff.Element{
 				Id: "ld2Only",
+			}, ldiff.Element{
+				Id: "notIndexed",
 			},
 		)
 
@@ -100,6 +102,10 @@ func TestNodeSync_Sync(t *testing.T) {
 		// cold update for ld2Only
 		fx1.coldSync.EXPECT().Sync(gomock.Any(), "ld2Only", acc2.Account().PeerId)
 		fx1.nodeHead.EXPECT().ReloadHeadFromStore(gomock.Any(), "ld2Only").Return(nil)
+
+		// the store is there, but nodehead doesn't know it
+		fx1.coldSync.EXPECT().Sync(gomock.Any(), "notIndexed", acc2.Account().PeerId).Return(coldsync.ErrSpaceExistsLocally)
+		fx1.nodeHead.EXPECT().ReloadHeadFromStore(gomock.Any(), "notIndexed").Return(nil)
 
 		// hot update for spaceA
 		fx1.hotSync.EXPECT().UpdateQueue([]string{"spaceA"})
