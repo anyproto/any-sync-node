@@ -436,6 +436,7 @@ func TestStorageService_IndexSpace(t *testing.T) {
 		spaceId, hash := newSpace(t, ss)
 		var gotId, gotHash string
 		ss.OnWriteHash(func(_ context.Context, id, h string) { gotId, gotHash = id, h })
+		ss.OnSpaceChange(func(string) { assert.Fail(t, "indexing is no change") })
 
 		require.NoError(t, ss.IndexSpace(ctx, spaceId, true))
 
@@ -471,6 +472,22 @@ func TestStorageService_IndexSpace(t *testing.T) {
 		require.NoError(t, held.Close(ctx))
 		requireReleased(t, ss, spaceId)
 	})
+}
+
+func TestStorageService_OnSpaceChange(t *testing.T) {
+	ss := newStorageService(t)
+	defer ss.Close(ctx)
+	var calls []string
+	ss.OnWriteHash(func(_ context.Context, id, hash string) { calls = append(calls, "hash "+id+" "+hash) })
+	ss.OnSpaceChange(func(id string) { calls = append(calls, "change "+id) })
+
+	store, err := ss.CreateSpaceStorage(ctx, NewStorageCreatePayload(t))
+	require.NoError(t, err)
+	defer store.Close(ctx)
+	require.NoError(t, store.StateStorage().SetHash(ctx, "aa"))
+	// it handles all updates before it returns
+	require.NoError(t, ss.updater.Close())
+	assert.Equal(t, []string{"hash " + store.Id() + " aa", "change " + store.Id()}, calls)
 }
 
 func TestStorageService_AnyStoreSynchronous(t *testing.T) {
