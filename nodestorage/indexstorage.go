@@ -66,6 +66,7 @@ type IndexStorage interface {
 	ReadHashes(ctx context.Context, iterFunc func(update SpaceUpdate) (bool, error)) (err error)
 	ReadSpacesByStatus(ctx context.Context, status SpaceStatus, iterFunc func(spaceId string) (bool, error)) (err error)
 	SetSpaceStatus(ctx context.Context, spaceId string, status SpaceStatus, recId string) (err error)
+	SwapSpaceStatus(ctx context.Context, spaceId string, from, to SpaceStatus) (err error)
 	SpaceStatus(ctx context.Context, spaceId string) (status SpaceStatus, err error)
 	SpaceStatusEntry(ctx context.Context, spaceId string) (entry SpaceStatusEntry, err error)
 	MarkArchived(ctx context.Context, spaceId string, compressedSize, uncompressedSize int64) (err error)
@@ -238,6 +239,21 @@ func (d *indexStorage) SetSpaceStatus(ctx context.Context, spaceId string, statu
 		return v, false, nil
 	}))
 	return tx.Commit()
+}
+
+// SwapSpaceStatus sets the status to to if it still is from, and fails for any
+// other status, for example when the space is being deleted. A space without a
+// status counts as Ok.
+func (d *indexStorage) SwapSpaceStatus(ctx context.Context, spaceId string, from, to SpaceStatus) (err error) {
+	_, err = d.spaceColl.UpsertId(ctx, spaceId, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.Value, modified bool, err error) {
+		if status := SpaceStatus(v.GetInt(statusKey)); status != from {
+			return v, false, fmt.Errorf("space status is %d", status)
+		}
+		v.Set(statusKey, a.NewNumberInt(int(to)))
+		v.Set(lastAccessKey, a.NewNumberInt(int(time.Now().Unix())))
+		return v, true, nil
+	}))
+	return err
 }
 
 // DeleteSpaceEntry removes the index entry entirely (unlike the deletion flow

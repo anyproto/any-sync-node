@@ -26,6 +26,9 @@ const (
 	defaultRepairIntervalMinutes = 60
 	// spaceRepairTimeout bounds a single space repair (quarantine + cold pull)
 	spaceRepairTimeout = time.Minute * 10
+	// restoreStatusTimeout bounds the write that sets a space back to Error; the
+	// index can be busy with another write
+	restoreStatusTimeout = time.Minute
 )
 
 func New() Repairer {
@@ -159,13 +162,18 @@ func (r *repairer) repairSpace(spaceId string) (err error) {
 		return
 	}
 	// the space must be openable for validation, and Error status blocks
-	// opening; on any failure below the status flips back to Error
-	if err = index.SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusOk, ""); err != nil {
+	// opening; on any failure below the status flips back to Error. A deletion
+	// that comes in before or during the repair keeps its status
+	if err = index.SwapSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusError, nodestorage.SpaceStatusOk); err != nil {
 		return
 	}
 	defer func() {
 		if err != nil {
-			if sErr := index.SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusError, ""); sErr != nil {
+			// a repair that is cancelled needs the write too: no later cycle would
+			// pick up a space that stays Ok
+			restoreCtx, restoreCancel := context.WithTimeout(context.WithoutCancel(ctx), restoreStatusTimeout)
+			defer restoreCancel()
+			if sErr := index.SwapSpaceStatus(restoreCtx, spaceId, nodestorage.SpaceStatusOk, nodestorage.SpaceStatusError); sErr != nil {
 				log.Error("can't restore error status", zap.String("spaceId", spaceId), zap.Error(sErr))
 			}
 		}
