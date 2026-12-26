@@ -70,6 +70,8 @@ type NodeStorage interface {
 	IndexStorage() IndexStorage
 	IndexSpace(ctx context.Context, spaceId string, setHead bool) error
 	SpaceStorage(ctx context.Context, spaceId string) (spacestorage.SpaceStorage, error)
+	// TryLockAndDo runs do, which fetches the store of a missing space, and opens
+	// the store. If it can't be opened, it is removed.
 	TryLockAndDo(ctx context.Context, spaceId string, do DoFunc) (err error)
 	TryLockAndOpenDb(ctx context.Context, spaceId string, do DoAfterOpenFunc) (err error)
 	DumpStorage(ctx context.Context, id string, do func(path string) error) (err error)
@@ -263,6 +265,22 @@ func (s *storageService) openDb(ctx context.Context, id string) (db anystore.DB,
 	return anystore.Open(ctx, dbPath, anyStoreConfig(s.synchronous))
 }
 
+// openNonEmptyDb opens the store of an existing space, which has collections.
+func (s *storageService) openNonEmptyDb(ctx context.Context, id string) (db anystore.DB, err error) {
+	if db, err = s.openDb(ctx, id); err != nil {
+		return nil, err
+	}
+	collNames, err := db.GetCollectionNames(ctx)
+	if err == nil && len(collNames) == 0 {
+		err = errNoCollections
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
 func (s *storageService) createDb(ctx context.Context, id string) (db anystore.DB, err error) {
 	dirPath := s.StoreDir(id)
 	err = os.MkdirAll(dirPath, 0755)
@@ -281,8 +299,9 @@ const (
 
 func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.Object, err error) {
 	var (
-		info string
-		cont *storageContainer
+		info    string
+		fetched bool
+		cont    *storageContainer
 	)
 	defer func() {
 		if cont != nil {
@@ -307,6 +326,7 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 			return nil, err
 		}
 		info = debugInfoIsAfterDo
+		fetched = true
 		// continue to open
 	} else if ctx.Value(createKeyVal) != nil {
 		if s.SpaceExists(id) {
@@ -322,16 +342,12 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 	} else {
 		info = debugInfoIsOpen
 	}
-	db, err := s.openDb(ctx, id)
+	db, err := s.openNonEmptyDb(ctx, id)
 	if err != nil {
-		return nil, s.dropIfDamaged(ctx, id, err)
-	}
-	collNames, err := db.GetCollectionNames(ctx)
-	if err == nil && len(collNames) == 0 {
-		err = errNoCollections
-	}
-	if err != nil {
-		_ = db.Close()
+		if fetched {
+			// a copy that stays would block fetching the space from the next owner
+			return nil, errors.Join(err, os.RemoveAll(s.StoreDir(id)))
+		}
 		return nil, s.dropIfDamaged(ctx, id, err)
 	}
 	cont = newStorageContainer(db, id)
