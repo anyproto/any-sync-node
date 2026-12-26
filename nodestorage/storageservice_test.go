@@ -1,6 +1,7 @@
 package nodestorage
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -414,6 +415,29 @@ func TestStorageService_loadFunc(t *testing.T) {
 		// SQLite removes the WAL when the last connection closes
 		assert.NoFileExists(t, dbPath+"-wal")
 	})
+	t.Run("damaged store is kept", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		spaceId := genDamagedStore(t, ss)
+
+		_, err := ss.SpaceStorage(ctx, spaceId)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
+		assert.True(t, ss.SpaceExists(spaceId))
+	})
+	t.Run("damaged fetched copy is removed", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		spaceId := genDamagedStore(t, ss)
+		fetchedDir := filepath.Join(t.TempDir(), spaceId)
+		require.NoError(t, os.Rename(ss.StoreDir(spaceId), fetchedDir))
+
+		err := ss.TryLockAndDo(ctx, spaceId, func() error {
+			return os.Rename(fetchedDir, ss.StoreDir(spaceId))
+		})
+		require.Error(t, err)
+		assert.NoDirExists(t, ss.StoreDir(spaceId))
+	})
 	t.Run("store without collections is removed", func(t *testing.T) {
 		ss := newStorageService(t)
 		defer ss.Close(ctx)
@@ -558,6 +582,28 @@ func TestStorageService_AnyStoreSynchronous(t *testing.T) {
 			})
 		}
 	})
+}
+
+// genDamagedStore creates a store that opens but whose collections can't be read.
+func genDamagedStore(t *testing.T, ss *storageService) (spaceId string) {
+	store := GenStorage(t, ss, 1, 1)
+	spaceId = store.Id()
+	require.NoError(t, store.Close(ctx))
+	require.NoError(t, ss.ForceRemove(spaceId))
+
+	const pageSize = 4096
+	f, err := os.OpenFile(filepath.Join(ss.StoreDir(spaceId), "store.db"), os.O_RDWR, 0)
+	require.NoError(t, err)
+	_, err = f.WriteAt(bytes.Repeat([]byte{0xff}, pageSize), pageSize)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	db, err := ss.openDb(ctx, spaceId)
+	require.NoError(t, err)
+	_, err = db.GetCollectionNames(ctx)
+	require.Error(t, err)
+	require.NoError(t, db.Close())
+	return spaceId
 }
 
 // storeSynchronous returns PRAGMA synchronous of the connection db's write

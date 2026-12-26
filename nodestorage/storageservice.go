@@ -67,6 +67,8 @@ type NodeStorage interface {
 	IndexStorage() IndexStorage
 	IndexSpace(ctx context.Context, spaceId string, setHead bool) error
 	SpaceStorage(ctx context.Context, spaceId string) (spacestorage.SpaceStorage, error)
+	// TryLockAndDo runs do, which puts the store of a missing space in place,
+	// and opens it. The store is removed when its collections can't be read.
 	TryLockAndDo(ctx context.Context, spaceId string, do DoFunc) (err error)
 	TryLockAndOpenDb(ctx context.Context, spaceId string, do DoAfterOpenFunc) (err error)
 	DumpStorage(ctx context.Context, id string, do func(path string) error) (err error)
@@ -278,8 +280,9 @@ const (
 
 func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.Object, err error) {
 	var (
-		info string
-		cont *storageContainer
+		info    string
+		fetched bool
+		cont    *storageContainer
 	)
 	defer func() {
 		if cont != nil {
@@ -304,6 +307,7 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 			return nil, err
 		}
 		info = debugInfoIsAfterDo
+		fetched = true
 		// continue to open
 	} else if ctx.Value(createKeyVal) != nil {
 		if s.SpaceExists(id) {
@@ -327,6 +331,10 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 	collNames, err := db.GetCollectionNames(ctx)
 	if err != nil {
 		_ = db.Close()
+		// a leftover copy blocks fetching the space from another peer
+		if fetched {
+			_ = os.RemoveAll(s.StoreDir(id))
+		}
 		return nil, err
 	}
 	if len(collNames) == 0 {
