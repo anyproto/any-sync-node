@@ -1,6 +1,7 @@
 package repairer
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -45,6 +46,31 @@ func TestIntegration_RepairFlows(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, quarantined, 1)
 		assert.Contains(t, quarantined[0].Name(), spaceId)
+		fx.assertRepairedOnA(t, spaceId)
+	})
+	t.Run("store corrupted while in use: marked on open and replaced from neighbor", func(t *testing.T) {
+		fx := newIntFixture(t)
+		spaceId := fx.genSpaceOnB(t)
+		csA := fx.appA.MustComponent(coldsync.CName).(coldsync.ColdSync)
+		require.NoError(t, csA.Sync(ctx, spaceId, "nodeB"))
+		require.NoError(t, fx.storageA.IndexSpace(ctx, spaceId, true))
+		require.NoError(t, fx.storageA.ForceRemove(spaceId))
+		// overwrite the page that lists the collections
+		const pageSize = 4096
+		f, err := os.OpenFile(filepath.Join(fx.storageA.StoreDir(spaceId), "store.db"), os.O_RDWR, 0)
+		require.NoError(t, err)
+		_, err = f.WriteAt(bytes.Repeat([]byte{0xff}, pageSize), pageSize)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+
+		_, err = fx.storageA.SpaceStorage(ctx, spaceId)
+		require.Error(t, err)
+		status, err := fx.storageA.IndexStorage().SpaceStatus(ctx, spaceId)
+		require.NoError(t, err)
+		require.Equal(t, nodestorage.SpaceStatusError, status)
+
+		fx.repairerA.repairCycle()
+		assert.Equal(t, uint32(1), fx.repairerA.stat.quarantined.Load())
 		fx.assertRepairedOnA(t, spaceId)
 	})
 	t.Run("missing db file: pulled from neighbor", func(t *testing.T) {

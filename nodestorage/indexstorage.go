@@ -72,6 +72,9 @@ type IndexStorage interface {
 	DeleteSpaceEntry(ctx context.Context, spaceId string) (err error)
 	MarkArchivedRemote(ctx context.Context, spaceId, hash string, compressedSize, uncompressedSize int64) (err error)
 	MarkError(ctx context.Context, spaceId string, errString string) (err error)
+	// MarkCorrupted moves a space from Ok to Error. A space in another status,
+	// such as a pending deletion, keeps it.
+	MarkCorrupted(ctx context.Context, spaceId string, errString string) (err error)
 	DeletionLogId(ctx context.Context) (id string, err error)
 	SetDeletionLogId(ctx context.Context, id string) (err error)
 	FindOldestInactiveSpace(ctx context.Context, olderThan time.Duration, skip int) (spaceId string, err error)
@@ -253,6 +256,19 @@ func (d *indexStorage) DeleteSpaceEntry(ctx context.Context, spaceId string) (er
 
 func (d *indexStorage) MarkError(ctx context.Context, spaceId string, errString string) (err error) {
 	_, err = d.spaceColl.UpdateId(ctx, spaceId, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.Value, modified bool, err error) {
+		v.Set(statusKey, a.NewNumberInt(int(SpaceStatusError)))
+		v.Set(errorKey, a.NewString(errString))
+		return v, true, nil
+	}))
+	return err
+}
+
+func (d *indexStorage) MarkCorrupted(ctx context.Context, spaceId string, errString string) (err error) {
+	_, err = d.spaceColl.UpsertId(ctx, spaceId, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.Value, modified bool, err error) {
+		// a missing status counts as Ok, as in SpaceStatus
+		if SpaceStatus(v.GetInt(statusKey)) != SpaceStatusOk {
+			return v, false, nil
+		}
 		v.Set(statusKey, a.NewNumberInt(int(SpaceStatusError)))
 		v.Set(errorKey, a.NewString(errString))
 		return v, true, nil

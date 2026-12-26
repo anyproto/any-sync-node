@@ -39,7 +39,8 @@ func TestRepairer_RepairSpace(t *testing.T) {
 	t.Run("corrupted db quarantined and pulled from a neighbor", func(t *testing.T) {
 		fx := newFixture(t)
 		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusError, NewHash: "someHash"}, nil)
-		fx.indexStorage.EXPECT().SetSpaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusOk, "").Return(nil)
+		// once for the validation and again after it, before the pull
+		fx.indexStorage.EXPECT().SetSpaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusOk, "").Return(nil).Times(2)
 		fx.storage.EXPECT().SpaceExists(spaceId).Return(true)
 		// in-place validation fails: db is corrupted
 		fx.storage.EXPECT().IndexSpace(gomock.Any(), spaceId, true).Return(errors.New("malformed database"))

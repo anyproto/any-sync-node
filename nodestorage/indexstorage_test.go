@@ -203,6 +203,33 @@ func TestIndexStorage_MarkError(t *testing.T) {
 	assert.Equal(t, SpaceStatusError, status)
 }
 
+func TestIndexStorage_MarkCorrupted(t *testing.T) {
+	fx, err := createTestIndexStorage(ctx, t.TempDir())
+	require.NoError(t, err)
+	defer fx.Close()
+
+	require.NoError(t, fx.UpdateHash(ctx, SpaceUpdate{SpaceId: "ok", NewHash: "hash"}))
+	require.NoError(t, fx.MarkCorrupted(ctx, "ok", "malformed"))
+	entry, err := fx.SpaceStatusEntry(ctx, "ok")
+	require.NoError(t, err)
+	assert.Equal(t, SpaceStatusError, entry.Status)
+	assert.Equal(t, "malformed", entry.Error)
+	assert.Equal(t, "hash", entry.NewHash)
+
+	require.NoError(t, fx.MarkCorrupted(ctx, "no entry", "malformed"))
+	status, err := fx.SpaceStatus(ctx, "no entry")
+	require.NoError(t, err)
+	assert.Equal(t, SpaceStatusError, status)
+
+	for _, kept := range []SpaceStatus{SpaceStatusRemove, SpaceStatusRemovePrepare, SpaceStatusArchived} {
+		require.NoError(t, fx.SetSpaceStatus(ctx, "kept", kept, ""))
+		require.NoError(t, fx.MarkCorrupted(ctx, "kept", "malformed"))
+		status, err = fx.SpaceStatus(ctx, "kept")
+		require.NoError(t, err)
+		assert.Equal(t, kept, status)
+	}
+}
+
 func createTestIndexStorage(ctx context.Context, tempDir string) (IndexStorage, error) {
 	dbPath := filepath.Join(tempDir, "test_index")
 	err := os.MkdirAll(dbPath, 0755)

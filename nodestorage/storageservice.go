@@ -22,6 +22,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/util/slice"
+	"github.com/anyproto/go-sqlite"
 	"go.uber.org/zap"
 )
 
@@ -68,7 +69,7 @@ type NodeStorage interface {
 	IndexSpace(ctx context.Context, spaceId string, setHead bool) error
 	SpaceStorage(ctx context.Context, spaceId string) (spacestorage.SpaceStorage, error)
 	// TryLockAndDo runs do, which puts the store of a missing space in place,
-	// and opens it. The store is removed when its collections can't be read.
+	// and opens it. The store is removed when it can't be opened.
 	TryLockAndDo(ctx context.Context, spaceId string, do DoFunc) (err error)
 	TryLockAndOpenDb(ctx context.Context, spaceId string, do DoAfterOpenFunc) (err error)
 	DumpStorage(ctx context.Context, id string, do func(path string) error) (err error)
@@ -262,6 +263,34 @@ func (s *storageService) openDb(ctx context.Context, id string) (db anystore.DB,
 	return anystore.Open(ctx, dbPath, anyStoreConfig(s.synchronous))
 }
 
+// openNonEmptyDb opens the store of an existing space. A store without
+// collections is a leftover of an unfinished creation and is removed.
+func (s *storageService) openNonEmptyDb(ctx context.Context, id string) (db anystore.DB, err error) {
+	if db, err = s.openDb(ctx, id); err != nil {
+		return nil, err
+	}
+	collNames, err := db.GetCollectionNames(ctx)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if len(collNames) == 0 {
+		_ = db.Close()
+		_ = os.RemoveAll(s.StoreDir(id))
+		return nil, spacestorage.ErrSpaceStorageMissing
+	}
+	return db, nil
+}
+
+// markCorrupted hands the space over to the repairer, which replaces the store
+// with a copy from another node.
+func (s *storageService) markCorrupted(ctx context.Context, id string, reason error) {
+	log.Error("space store is corrupted", zap.String("spaceId", id), zap.Error(reason))
+	if err := s.indexStorage.MarkCorrupted(ctx, id, reason.Error()); err != nil {
+		log.Error("can't mark a corrupted space", zap.String("spaceId", id), zap.Error(err))
+	}
+}
+
 func (s *storageService) createDb(ctx context.Context, id string) (db anystore.DB, err error) {
 	dirPath := s.StoreDir(id)
 	err = os.MkdirAll(dirPath, 0755)
@@ -323,24 +352,15 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 	} else {
 		info = debugInfoIsOpen
 	}
-	// we assume that the database is not empty
-	db, err := s.openDb(ctx, id)
+	db, err := s.openNonEmptyDb(ctx, id)
 	if err != nil {
-		return nil, err
-	}
-	collNames, err := db.GetCollectionNames(ctx)
-	if err != nil {
-		_ = db.Close()
-		// a leftover copy blocks fetching the space from another peer
 		if fetched {
+			// a leftover copy blocks fetching the space from another peer
 			_ = os.RemoveAll(s.StoreDir(id))
+		} else if isCorrupted(err) {
+			s.markCorrupted(ctx, id, err)
 		}
 		return nil, err
-	}
-	if len(collNames) == 0 {
-		_ = db.Close()
-		_ = os.RemoveAll(s.StoreDir(id))
-		return nil, spacestorage.ErrSpaceStorageMissing
 	}
 	cont = newStorageContainer(db, id)
 
@@ -646,6 +666,12 @@ func (s *storageService) Close(ctx context.Context) (err error) {
 	}
 	s.statService.RemoveProvider(s)
 	return
+}
+
+// isCorrupted reports whether SQLite found the store file damaged.
+func isCorrupted(err error) bool {
+	code := sqlite.ErrCode(err).ToPrimary()
+	return code == sqlite.ResultCorrupt || code == sqlite.ResultNotADB
 }
 
 type storageContainer struct {

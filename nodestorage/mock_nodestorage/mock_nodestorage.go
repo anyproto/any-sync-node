@@ -436,6 +436,20 @@ func (mr *MockIndexStorageMockRecorder) MarkArchivedRemote(ctx, spaceId, hash, c
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkArchivedRemote", reflect.TypeOf((*MockIndexStorage)(nil).MarkArchivedRemote), ctx, spaceId, hash, compressedSize, uncompressedSize)
 }
 
+// MarkCorrupted mocks base method.
+func (m *MockIndexStorage) MarkCorrupted(ctx context.Context, spaceId, errString string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "MarkCorrupted", ctx, spaceId, errString)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// MarkCorrupted indicates an expected call of MarkCorrupted.
+func (mr *MockIndexStorageMockRecorder) MarkCorrupted(ctx, spaceId, errString any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkCorrupted", reflect.TypeOf((*MockIndexStorage)(nil).MarkCorrupted), ctx, spaceId, errString)
+}
+
 // MarkError mocks base method.
 func (m *MockIndexStorage) MarkError(ctx context.Context, spaceId, errString string) error {
 	m.ctrl.T.Helper()

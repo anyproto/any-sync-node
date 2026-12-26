@@ -185,6 +185,10 @@ func (r *repairer) repairSpace(spaceId string) (err error) {
 		}
 		r.stat.quarantined.Add(1)
 		log.Warn("corrupted space quarantined", zap.String("spaceId", spaceId), zap.String("path", quarantinePath))
+		// opening a corrupted store sets Error again, which blocks the pull
+		if err = index.SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusOk, ""); err != nil {
+			return
+		}
 	}
 
 	// pull a valid copy from a responsible neighbor
