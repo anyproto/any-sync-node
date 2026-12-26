@@ -129,7 +129,7 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 // Any other failed load can take long, and every queued message of the space would repeat it while the other spaces
 // of the stream wait.
 func (s *streamOpener) isCheapFailure(spaceId string, err error) bool {
-	if errors.Is(err, nodestorage.ErrStatusRefused) {
+	if errors.Is(err, nodestorage.ErrStatusRefused) || errors.Is(err, errDeletedSpace) {
 		return true
 	}
 	// compared directly: a space that fails to start wraps the error. A node that isn't an owner has asked the owners.

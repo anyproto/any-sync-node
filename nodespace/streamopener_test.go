@@ -22,6 +22,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/peermanager/mock_peermanager"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/net/streampool"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -372,13 +373,15 @@ func TestStreamOpener_UnavailableSpace(t *testing.T) {
 		{"never stored", nodestorage.SpaceStatusOk, true},
 		{"deletion prepared", nodestorage.SpaceStatusRemovePrepare, true},
 		{"deleted", nodestorage.SpaceStatusRemove, true},
+		{"handed off, then deletion prepared", nodestorage.SpaceStatusRemovePrepare, false},
+		{"handed off, then deleted", nodestorage.SpaceStatusRemove, false},
 		{"damaged", nodestorage.SpaceStatusError, true},
 		{"handed off", nodestorage.SpaceStatusMoved, false},
 		{"not responsible", nodestorage.SpaceStatusNotResponsible, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := peerProtoCtx(testClientPeerId, 14)
-			spaceId := fmt.Sprintf("space.%d", tc.status)
+			spaceId := fmt.Sprintf("space%v.%d", tc.responsible, tc.status)
 			fx.nodeConf.EXPECT().IsResponsible(spaceId).Return(tc.responsible).AnyTimes()
 			if tc.status != nodestorage.SpaceStatusOk {
 				require.NoError(t, storage.IndexStorage().SetSpaceStatus(ctx, spaceId, tc.status, ""))
@@ -389,6 +392,24 @@ func TestStreamOpener_UnavailableSpace(t *testing.T) {
 			require.NoError(t, fx.opener.HandleMessage(ctx, testClientPeerId, newHeadUpdateMsg(t, spaceId, nil)))
 		})
 	}
+
+	t.Run("push of a deleted space", func(t *testing.T) {
+		ctx := peerProtoCtx(testClientPeerId, 14)
+		payload := nodestorage.NewStorageCreatePayload(t)
+		spaceId := payload.SpaceHeaderWithId.Id
+		require.NoError(t, storage.IndexStorage().SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusRemove, ""))
+		_, err := s.GetSpace(context.WithValue(ctx, commonspace.AddSpaceCtxKey, commonspace.SpaceDescription{
+			SpaceHeader:          payload.SpaceHeaderWithId,
+			AclId:                payload.AclWithId.Id,
+			AclPayload:           payload.AclWithId.Payload,
+			SpaceSettingsId:      payload.SpaceSettingsWithId.Id,
+			SpaceSettingsPayload: payload.SpaceSettingsWithId.RawChange,
+		}), spaceId)
+		// the pushing peer gets the code of a missing space
+		require.Equal(t, spacesyncproto.ErrSpaceMissing, rpcerr.Unwrap(err))
+		// an update that waits for the push gets the same error
+		require.True(t, fx.opener.isCheapFailure(spaceId, err))
+	})
 }
 
 // TestStreamOpener_SharedStream reads a real stream, because it is the stream pool
