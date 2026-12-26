@@ -696,8 +696,21 @@ func newStorageContainer(db anystore.DB, id string) *storageContainer {
 	}
 }
 
+// Close closes the db also when it is in use. Acquire fails from then on.
 func (s *storageContainer) Close() (err error) {
+	s.mx.Lock()
+	s.isClosing = true
+	ch := make(chan struct{})
+	s.closeCh = ch
+	s.mx.Unlock()
+	defer close(ch)
 	return s.db.Close()
+}
+
+func (s *storageContainer) closed() bool {
+	s.mx.Lock()
+	defer s.mx.Unlock()
+	return s.isClosing
 }
 
 func (s *storageContainer) Acquire() (anystore.DB, error) {

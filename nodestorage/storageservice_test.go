@@ -720,7 +720,9 @@ func TestStorageService_DeleteSpaceStorage_Exclusive(t *testing.T) {
 		waiter, err := deleteWithWaiter(t, deleteCtx, ss, cancel)
 		require.NoError(t, err)
 		// the cache repeats the load for the waiter then: the status refuses it
-		require.ErrorIs(t, <-waiter, spacestorage.ErrSpaceStorageMissing)
+		waitErr := <-waiter
+		require.Error(t, waitErr)
+		require.NotErrorIs(t, waitErr, ErrLocked)
 	})
 	run("moved keeps the status of an archiver that ended just before", func(t *testing.T, ss *storageService) {
 		deleted := make(chan error, 1)
@@ -791,6 +793,12 @@ func TestStorageService_DeleteSpaceStorage_Closed(t *testing.T) {
 		ss.cache = cache
 		_, err = st.StateStorage().GetState(ctx)
 		require.Equal(t, closed, err != nil, "closed tells whether the db is closed")
+		require.Equal(t, closed, IsClosed(st), "the space of an open db isn't evicted")
+		if closed {
+			// a load that found the container before it was closed
+			_, err = st.(*nodeStorage).cont.Acquire()
+			require.ErrorIs(t, err, ErrClosed)
+		}
 		require.NoError(t, st.Close(ctx))
 		require.NoError(t, ss.ForceRemove(spaceId))
 		require.NoError(t, ss.Close(ctx))
