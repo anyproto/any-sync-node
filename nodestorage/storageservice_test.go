@@ -478,7 +478,7 @@ func TestStorageService_AnyStoreSynchronous(t *testing.T) {
 		setting string
 		want    int
 	}{
-		{setting: "", want: 0}, // unset: off, as before the setting existed
+		{setting: "", want: 1}, // unset: normal, which a power loss doesn't corrupt
 		{setting: "off", want: 0},
 		{setting: "normal", want: 1},
 		{setting: "full", want: 2},

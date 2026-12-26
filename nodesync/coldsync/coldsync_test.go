@@ -57,6 +57,22 @@ func TestColdSync_Sync(t *testing.T) {
 		// 100 trees + acl + settings
 		require.Equal(t, 102, cnt)
 	})
+	t.Run("a copy that isn't on the disk is not installed", func(t *testing.T) {
+		fxC, fxS, peerId := makeClientServer(t)
+		defer fxC.Finish(t)
+		defer fxS.Finish(t)
+		store := nodestorage.GenStorage(t, fxS.store, 1, 1)
+		defer store.Close(ctx)
+		// the null device takes every write, but can't be synced
+		copyDir := fxC.store.StoreDir("." + store.Id())
+		require.NoError(t, os.MkdirAll(copyDir, 0o755))
+		require.NoError(t, os.Symlink(os.DevNull, filepath.Join(copyDir, "store.db")))
+		// not Sync: it opens the store that gets installed without the sync, and SQLite shouldn't open the null device
+		err := fxC.ColdSync.(*coldSync).coldSync(ctx, store.Id(), peerId)
+		require.ErrorContains(t, err, "sync "+filepath.Join(copyDir, "store.db"))
+		require.NoDirExists(t, copyDir)
+		require.NoDirExists(t, fxC.store.StoreDir(store.Id()))
+	})
 	t.Run("space missing", func(t *testing.T) {
 		fxC, fxS, peerId := makeClientServer(t)
 		defer fxC.Finish(t)

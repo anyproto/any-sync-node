@@ -379,7 +379,9 @@ func (a *archive) restoreFile(ctx context.Context, spaceId string) (err error) {
 	if _, err = io.Copy(storeFile, gzipReader); err != nil {
 		return
 	}
-	return
+	// nothing else syncs the store until SQLite's first checkpoint of it: a power
+	// loss before that could leave a malformed store that the index calls restored
+	return storeFile.Sync()
 }
 
 func (a *archive) check(ctx context.Context) error {

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +27,17 @@ func TestNewFromFile_StorageAnyStoreSynchronous(t *testing.T) {
 		c, err := NewFromFile(path)
 		require.NoError(t, err)
 		assert.Equal(t, tc.want, c.GetStorage().AnyStoreSynchronous)
+	}
+}
+
+func TestNewFromFile_SampleConfigs(t *testing.T) {
+	paths, err := filepath.Glob("../etc/configs/*.yml")
+	require.NoError(t, err)
+	for _, path := range append(paths, "../etc/any-sync-node.yml") {
+		c, err := NewFromFile(path)
+		require.NoError(t, err)
+		// a node that copies a sample shouldn't get stores that a power loss corrupts
+		assert.NotEqual(t, "off", strings.ToLower(c.GetStorage().AnyStoreSynchronous), path)
 	}
 }
 

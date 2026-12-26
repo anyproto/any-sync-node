@@ -108,7 +108,11 @@ func (fs *fileSaver) copier() {
 		fs.copierDone <- err
 		return
 	}
-	_, err = io.Copy(fs.f, gr)
+	if _, err = io.Copy(fs.f, gr); err == nil {
+		// nothing else syncs the copy until SQLite's first checkpoint of it: a
+		// power loss before that could leave it malformed
+		err = fs.f.Sync()
+	}
 	fs.copierDone <- err
 }
 
