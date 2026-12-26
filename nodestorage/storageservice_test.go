@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -388,6 +389,45 @@ func TestStorageService_TryLockAndOpenDb(t *testing.T) {
 	})
 }
 
+func TestStorageService_loadFunc(t *testing.T) {
+	t.Run("cancelled load keeps the store", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		store := GenStorage(t, ss, 1, 1)
+		spaceId := store.Id()
+		require.NoError(t, store.Close(ctx))
+		require.NoError(t, ss.ForceRemove(spaceId))
+		dbPath := filepath.Join(ss.StoreDir(spaceId), "store.db")
+
+		// cancel at each point where the load checks its ctx
+		for checks := int64(1); ; checks++ {
+			require.Less(t, checks, int64(1000), "the load never succeeds")
+			cont, err := ss.loadFunc(newCancelAfterCtx(t, checks), spaceId)
+			if err == nil {
+				require.Greater(t, checks, int64(1))
+				require.NoError(t, cont.Close())
+				break
+			}
+			require.NotErrorIs(t, err, spacestorage.ErrSpaceStorageMissing, "cancelled at check %d", checks)
+			require.FileExists(t, dbPath, "cancelled at check %d", checks)
+		}
+		// SQLite removes the WAL when the last connection closes
+		assert.NoFileExists(t, dbPath+"-wal")
+	})
+	t.Run("store without collections is removed", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		const spaceId = "space.empty"
+		db, err := ss.createDb(ctx, spaceId)
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+
+		_, err = ss.SpaceStorage(ctx, spaceId)
+		require.ErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
+		assert.NoDirExists(t, ss.StoreDir(spaceId))
+	})
+}
+
 func TestStorageService_IndexSpace(t *testing.T) {
 	newSpace := func(t *testing.T, ss *storageService) (spaceId, hash string) {
 		store, err := ss.CreateSpaceStorage(ctx, NewStorageCreatePayload(t))
@@ -620,6 +660,37 @@ func (m mockConfigGetter) GetStorage() Config {
 		Path:                m.tempStoreOld,
 		AnyStorePath:        m.tempStoreNew,
 		AnyStoreSynchronous: m.anyStoreSynchronous,
+	}
+}
+
+// cancelAfterCtx is cancelled by its checks-th Done or Err call.
+type cancelAfterCtx struct {
+	context.Context
+	cancel context.CancelFunc
+	checks atomic.Int64
+}
+
+func newCancelAfterCtx(t *testing.T, checks int64) *cancelAfterCtx {
+	parent, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	c := &cancelAfterCtx{Context: parent, cancel: cancel}
+	c.checks.Store(checks)
+	return c
+}
+
+func (c *cancelAfterCtx) Done() <-chan struct{} {
+	c.check()
+	return c.Context.Done()
+}
+
+func (c *cancelAfterCtx) Err() error {
+	c.check()
+	return c.Context.Err()
+}
+
+func (c *cancelAfterCtx) check() {
+	if c.checks.Add(-1) == 0 {
+		c.cancel()
 	}
 }
 
