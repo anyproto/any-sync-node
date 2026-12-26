@@ -3,7 +3,6 @@ package spacedeleter
 import (
 	"context"
 	"errors"
-	"os"
 	"testing"
 	"time"
 
@@ -271,7 +270,6 @@ type spaceDeleterFixture struct {
 	deleter      *spaceDeleter
 	waiterChan   chan struct{}
 	ctrl         *gomock.Controller
-	dir          string
 	app          *app.App
 	// deleteObject answers the deletion of archive objects
 	deleteObject func(ctx context.Context) error
@@ -287,8 +285,7 @@ func (sc storeConfig) GetStorage() nodestorage.Config {
 }
 
 func newSpaceDeleterFixture(t *testing.T) *spaceDeleterFixture {
-	dir, err := os.MkdirTemp("", "")
-	require.NoError(t, err)
+	dir := t.TempDir()
 	a := new(app.App)
 	ctrl := gomock.NewController(t)
 	waiterChan := make(chan struct{})
@@ -323,7 +320,7 @@ func newSpaceDeleterFixture(t *testing.T) *spaceDeleterFixture {
 		Register(archiveStore).
 		Register(nodeHead).
 		Register(deleter)
-	err = a.Start(context.Background())
+	err := a.Start(context.Background())
 	require.NoError(t, err)
 	fx.coordClient = coordClient
 	fx.spaceService = spaceService
@@ -345,6 +342,4 @@ func (fx *spaceDeleterFixture) stop(t *testing.T) {
 	err := fx.app.Close(context.Background())
 	require.NoError(t, err)
 	fx.ctrl.Finish()
-	err = os.RemoveAll(fx.dir)
-	require.NoError(t, err)
 }
