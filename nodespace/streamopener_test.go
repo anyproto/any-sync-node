@@ -2,7 +2,7 @@ package nodespace
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,16 +13,27 @@ import (
 	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/auth/mock_auth"
+	"github.com/anyproto/any-sync/commonspace"
+	"github.com/anyproto/any-sync/commonspace/config"
 	"github.com/anyproto/any-sync/commonspace/mock_commonspace"
+	"github.com/anyproto/any-sync/commonspace/object/treemanager"
+	"github.com/anyproto/any-sync/commonspace/object/treemanager/mock_treemanager"
+	"github.com/anyproto/any-sync/commonspace/peermanager"
+	"github.com/anyproto/any-sync/commonspace/peermanager/mock_peermanager"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/net/streampool"
+	"github.com/anyproto/any-sync/nodeconf"
+	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
+	"github.com/anyproto/any-sync/testutil/accounttest"
+	"github.com/anyproto/any-sync/testutil/anymock"
 	"github.com/anyproto/any-sync/util/multiqueue"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/anyproto/any-sync-node/archive/mock_archive"
 	"github.com/anyproto/any-sync-node/nodestorage"
 )
 
@@ -58,6 +69,7 @@ func (s *stubSpaceGetter) GetStats(context.Context, string, int) (nodestorage.Sp
 type streamOpenerFixture struct {
 	opener      *streamOpener
 	mockAuth    *mock_auth.MockAuthService
+	nodeConf    *mock_nodeconf.MockService
 	streamPool  *recordingStreamPool
 	spaceGetter *stubSpaceGetter
 	writeGate   *writeGate
@@ -69,6 +81,8 @@ func newStreamOpenerFixture(t *testing.T) *streamOpenerFixture {
 	mockAuth := mock_auth.NewMockAuthService(ctrl)
 	mockAuth.EXPECT().Name().Return(auth.CName).AnyTimes()
 	mockAuth.EXPECT().Init(gomock.Any()).Return(nil).AnyTimes()
+	nodeConf := mock_nodeconf.NewMockService(ctrl)
+	nodeConf.EXPECT().Name().Return(nodeconf.CName).AnyTimes()
 
 	sp := &recordingStreamPool{}
 	sg := &stubSpaceGetter{}
@@ -77,6 +91,7 @@ func newStreamOpenerFixture(t *testing.T) *streamOpenerFixture {
 
 	a := new(app.App)
 	a.Register(mockAuth).
+		Register(nodeConf).
 		Register(sp).
 		Register(sg).
 		Register(wg).
@@ -87,6 +102,7 @@ func newStreamOpenerFixture(t *testing.T) *streamOpenerFixture {
 	return &streamOpenerFixture{
 		opener:      opener,
 		mockAuth:    mockAuth,
+		nodeConf:    nodeConf,
 		streamPool:  sp,
 		spaceGetter: sg,
 		writeGate:   wg,
@@ -238,25 +254,141 @@ func TestStreamOpener_HandleMessage(t *testing.T) {
 		assert.Empty(t, fx.streamPool.notices())
 	})
 
-	t.Run("GetSpace error after IsAllow drops the HeadUpdate and keeps the stream open", func(t *testing.T) {
-		fx := newStreamOpenerFixture(t)
-		ctx := peerProtoCtx(testClientPeerId, 14)
-		fx.spaceGetter.getFn = func(_ context.Context, id string) (NodeSpace, error) {
-			assert.Equal(t, testStreamSpaceId, id)
-			return nil, errors.New("space load failed")
-		}
-		fx.mockAuth.EXPECT().IsAllow(ctx, auth.Action{
-			SpaceId: testStreamSpaceId,
-			Op:      "objectSyncStream",
-			Perm:    authproto.Permission_SyncWrite,
-		}).Return(true)
+	for _, tc := range []struct {
+		name        string
+		loadErr     error
+		responsible bool
+		wantErr     error
+	}{
+		{
+			name:        "owner without the space drops the HeadUpdate and keeps the stream open",
+			loadErr:     spacesyncproto.ErrSpaceMissing,
+			responsible: true,
+		},
+		{
+			// the other owners were asked for the space
+			name:    "node that isn't an owner closes the stream when it can't get the space",
+			loadErr: spacesyncproto.ErrSpaceMissing,
+			wantErr: spacesyncproto.ErrSpaceMissing,
+		},
+		{
+			// the storage was opened, but the settings tree is missing
+			name:        "space that can't be started closes the stream",
+			loadErr:     fmt.Errorf("can't init service: %w", spacesyncproto.ErrSpaceMissing),
+			responsible: true,
+			wantErr:     spacesyncproto.ErrSpaceMissing,
+		},
+		{
+			name:        "any other load error closes the stream",
+			loadErr:     context.DeadlineExceeded,
+			responsible: true,
+			wantErr:     context.DeadlineExceeded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newStreamOpenerFixture(t)
+			ctx := peerProtoCtx(testClientPeerId, 14)
+			fx.nodeConf.EXPECT().IsResponsible(testStreamSpaceId).Return(tc.responsible).AnyTimes()
+			fx.spaceGetter.getFn = func(_ context.Context, id string) (NodeSpace, error) {
+				assert.Equal(t, testStreamSpaceId, id)
+				return nil, tc.loadErr
+			}
+			fx.mockAuth.EXPECT().IsAllow(ctx, auth.Action{
+				SpaceId: testStreamSpaceId,
+				Op:      "objectSyncStream",
+				Perm:    authproto.Permission_SyncWrite,
+			}).Return(true)
 
-		hu := newHeadUpdateMsg(t, testStreamSpaceId, []byte("head-update"))
-		require.NoError(t, fx.opener.HandleMessage(ctx, testClientPeerId, hu))
-		assert.Equal(t, int32(1), fx.spaceGetter.calls.Load())
-		assert.Nil(t, hu.Bytes)
-		assert.Empty(t, fx.streamPool.notices())
-	})
+			hu := newHeadUpdateMsg(t, testStreamSpaceId, []byte("head-update"))
+			require.ErrorIs(t, fx.opener.HandleMessage(ctx, testClientPeerId, hu), tc.wantErr)
+			assert.Equal(t, int32(1), fx.spaceGetter.calls.Load())
+			assert.Nil(t, hu.Bytes)
+			assert.Empty(t, fx.streamPool.notices())
+		})
+	}
+}
+
+type storageStubConfig struct {
+	rpcStubConfig
+	dir string
+}
+
+func (c storageStubConfig) GetStorage() nodestorage.Config {
+	return nodestorage.Config{Path: c.dir, AnyStorePath: c.dir}
+}
+
+func (c storageStubConfig) GetSpace() config.Config { return config.Config{} }
+
+// noPeers fails the test when a space asks another node
+type noPeers struct {
+	ctrl *gomock.Controller
+}
+
+func (p noPeers) Init(*app.App) error { return nil }
+func (p noPeers) Name() string        { return peermanager.CName }
+
+func (p noPeers) NewPeerManager(context.Context, string) (peermanager.PeerManager, error) {
+	return mock_peermanager.NewMockPeerManager(p.ctrl), nil
+}
+
+// TestStreamOpener_UnavailableSpace loads with the real storage and space service, because the handler
+// depends on the errors that they return
+func TestStreamOpener_UnavailableSpace(t *testing.T) {
+	fx := newStreamOpenerFixture(t)
+	ctrl := gomock.NewController(t)
+	archive := mock_archive.NewMockArchive(ctrl)
+	anymock.ExpectComp(archive.EXPECT(), "node.archive")
+	treeManager := mock_treemanager.NewMockTreeManager(ctrl)
+	anymock.ExpectComp(treeManager.EXPECT(), treemanager.CName)
+	storage := nodestorage.New()
+	spaceService := commonspace.New()
+	a := new(app.App)
+	a.Register(storageStubConfig{dir: t.TempDir()}).
+		Register(archive).
+		Register(&accounttest.AccountTestService{}).
+		Register(fx.nodeConf).
+		Register(treeManager).
+		Register(storage).
+		Register(rpctest.NewTestPool()).
+		Register(fx.streamPool).
+		Register(noPeers{ctrl: ctrl}).
+		Register(spaceService)
+	fx.nodeConf.EXPECT().Init(gomock.Any()).Return(nil)
+	fx.nodeConf.EXPECT().Run(gomock.Any()).Return(nil)
+	fx.nodeConf.EXPECT().Close(gomock.Any()).Return(nil)
+	require.NoError(t, a.Start(context.Background()))
+	t.Cleanup(func() { require.NoError(t, a.Close(context.Background())) })
+	s := &service{commonSpace: spaceService, spaceStorageProvider: storage}
+	s.spaceCache = ocache.New(s.loadSpace)
+	t.Cleanup(func() { require.NoError(t, s.spaceCache.Close()) })
+	fx.spaceGetter.getFn = s.GetSpace
+	fx.mockAuth.EXPECT().IsAllow(gomock.Any(), gomock.Any()).Return(true).AnyTimes()
+
+	for _, tc := range []struct {
+		name        string
+		status      nodestorage.SpaceStatus
+		responsible bool
+	}{
+		{"never stored", nodestorage.SpaceStatusOk, true},
+		{"deletion prepared", nodestorage.SpaceStatusRemovePrepare, true},
+		{"deleted", nodestorage.SpaceStatusRemove, true},
+		{"damaged", nodestorage.SpaceStatusError, true},
+		{"handed off", nodestorage.SpaceStatusMoved, false},
+		{"not responsible", nodestorage.SpaceStatusNotResponsible, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := peerProtoCtx(testClientPeerId, 14)
+			spaceId := fmt.Sprintf("space.%d", tc.status)
+			fx.nodeConf.EXPECT().IsResponsible(spaceId).Return(tc.responsible).AnyTimes()
+			if tc.status != nodestorage.SpaceStatusOk {
+				require.NoError(t, storage.IndexStorage().SetSpaceStatus(ctx, spaceId, tc.status, ""))
+			}
+			_, err := s.GetSpace(ctx, spaceId)
+			require.Error(t, err)
+
+			require.NoError(t, fx.opener.HandleMessage(ctx, testClientPeerId, newHeadUpdateMsg(t, spaceId, nil)))
+		})
+	}
 }
 
 // TestStreamOpener_SharedStream reads a real stream, because it is the stream pool
@@ -272,7 +404,7 @@ func TestStreamOpener_SharedStream(t *testing.T) {
 		getFailing func(ctrl *gomock.Controller) (NodeSpace, error)
 	}{
 		{
-			name: "space the node doesn't have",
+			name: "space the owner doesn't have",
 			getFailing: func(*gomock.Controller) (NodeSpace, error) {
 				return nil, spacesyncproto.ErrSpaceMissing
 			},
@@ -290,6 +422,7 @@ func TestStreamOpener_SharedStream(t *testing.T) {
 			fx := newStreamOpenerFixture(t)
 			ctrl := gomock.NewController(t)
 			fx.mockAuth.EXPECT().IsAllow(gomock.Any(), gomock.Any()).Return(true).Times(3)
+			fx.nodeConf.EXPECT().IsResponsible(failingSpaceId).Return(true).AnyTimes()
 
 			delivered := make(chan string, 2)
 			healthySpace := mock_commonspace.NewMockSpace(ctrl)
@@ -318,7 +451,7 @@ func TestStreamOpener_SharedStream(t *testing.T) {
 				select {
 				case got := <-delivered:
 					assert.Equal(t, want, got)
-				case <-time.After(5 * time.Second):
+				case <-time.After(streamTestTimeout):
 					require.Failf(t, "head update not delivered", "objectId: %s", want)
 				}
 			}
@@ -336,7 +469,7 @@ func (fx *streamOpenerFixture) openClientStream(t *testing.T) spacesyncproto.DRP
 	nodePeer, err := testServer.Dial("node")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = nodePeer.Close() })
-	conn, err := nodePeer.AcquireDrpcConn(ctx)
+	conn, err := AcquireStreamConn(ctx, nodePeer)
 	require.NoError(t, err)
 	stream, err := spacesyncproto.NewDRPCSpaceSyncClient(conn).ObjectSyncStream(ctx)
 	require.NoError(t, err)

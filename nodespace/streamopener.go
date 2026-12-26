@@ -14,8 +14,11 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/streampool"
 	"github.com/anyproto/any-sync/net/streampool/streamhandler"
+	"github.com/anyproto/any-sync/nodeconf"
 	"go.uber.org/zap"
 	"storj.io/drpc"
+
+	"github.com/anyproto/any-sync-node/nodestorage"
 )
 
 const maxSpaceIdLen = 256
@@ -34,6 +37,7 @@ type streamOpener struct {
 	streamPool  streampool.StreamPool
 	spaceGetter Service
 	auth        auth.AuthService
+	nodeConf    nodeconf.Service
 	notifier    WriteDeniedNotifier
 }
 
@@ -41,6 +45,7 @@ func (s *streamOpener) Init(a *app.App) (err error) {
 	s.streamPool = a.MustComponent(streampool.CName).(streampool.StreamPool)
 	s.spaceGetter = a.MustComponent(CName).(Service)
 	s.auth = a.MustComponent(auth.CName).(auth.AuthService)
+	s.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
 	s.notifier, _ = a.Component(syncdeps.CNameWriteGate).(WriteDeniedNotifier)
 	return
 }
@@ -105,19 +110,30 @@ func (s *streamOpener) HandleMessage(peerCtx context.Context, peerId string, msg
 		objectmessages.FreeHeadUpdate(syncMsg)
 		return nil
 	}
-	// The stream carries every space of the peer, and an error returned here closes it:
-	// a message that its space can't take is dropped.
+	// The stream carries every space of the peer, and an error returned here closes it.
 	sp, err := s.spaceGetter.GetSpace(peerCtx, spaceId)
 	if err != nil {
 		objectmessages.FreeHeadUpdate(syncMsg)
-		// debug: the service has logged the failed load
-		log.DebugCtx(peerCtx, "head update dropped: can't get space", zap.String("spaceId", spaceId), zap.Error(err))
-		return nil
+		if s.isCheapFailure(spaceId, err) {
+			return nil
+		}
+		return err
 	}
 	if err = sp.HandleMessage(peerCtx, syncMsg); err != nil {
 		log.InfoCtx(peerCtx, "head update dropped", zap.String("spaceId", spaceId), zap.Error(err))
 	}
 	return nil
+}
+
+// isCheapFailure reports whether the node knew at once that it can't load the space: then only the message is dropped.
+// Any other failed load can take long, and every queued message of the space would repeat it while the other spaces
+// of the stream wait.
+func (s *streamOpener) isCheapFailure(spaceId string, err error) bool {
+	if errors.Is(err, nodestorage.ErrStatusRefused) {
+		return true
+	}
+	// compared directly: a space that fails to start wraps the error. A node that isn't an owner has asked the owners.
+	return err == spacesyncproto.ErrSpaceMissing && s.nodeConf.IsResponsible(spaceId)
 }
 
 func (s *streamOpener) NewReadMessage() drpc.Message {

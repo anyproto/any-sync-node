@@ -36,6 +36,9 @@ var (
 	ErrDoesntSupportSpaceStats = errors.New("doesn't support nodestorage.ObjectSpaceStats")
 	ErrDeleted                 = errors.New("space storage deleted")
 
+	// ErrStatusRefused means that the space can't be loaded because of its index status: it was handed off or is damaged
+	ErrStatusRefused = errors.New("space status doesn't allow loading")
+
 	errNoCollections = errors.New("store has no collections")
 )
 
@@ -432,7 +435,7 @@ func (s *storageService) checkStatus(ctx context.Context, spaceId string) (err e
 	case SpaceStatusArchived:
 		return ErrArchived
 	default:
-		return fmt.Errorf("unknown status: %v", status)
+		return fmt.Errorf("%w: %v", ErrStatusRefused, status)
 	}
 }
 
