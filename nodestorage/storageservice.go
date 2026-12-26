@@ -296,8 +296,13 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 
 	if deleteFn, ok := ctx.Value(deleteKeyVal).(func()); ok {
 		deleteFn()
-		// for the loads that waited for the deletion, however it ended
-		return nil, ErrLocked
+		// the loads that waited for the deletion get the answer of the new status.
+		// ErrLocked, if it still lets the space load or restores it
+		statusErr := s.checkStatus(context.WithoutCancel(ctx), id)
+		if statusErr == nil || errors.Is(statusErr, ErrArchived) {
+			statusErr = ErrLocked
+		}
+		return nil, statusErr
 	}
 
 	statusErr := s.checkStatus(ctx, id)

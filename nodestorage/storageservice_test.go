@@ -707,7 +707,11 @@ func TestStorageService_DeleteSpaceStorage_Exclusive(t *testing.T) {
 	run("other loads wait", func(t *testing.T, ss *storageService) {
 		waiter, err := deleteWithWaiter(t, ctx, ss, func() {})
 		require.NoError(t, err)
-		require.ErrorIs(t, <-waiter, ErrLocked)
+		// they get the same answer as a load after the deletion
+		waitErr := <-waiter
+		_, err = ss.WaitSpaceStorage(ctx, spaceId)
+		require.Error(t, err)
+		require.Equal(t, err, waitErr)
 	})
 	run("other loads don't get the error of the deletion", func(t *testing.T, ss *storageService) {
 		ss.indexStorage = brokenIndex{ss.indexStorage}
