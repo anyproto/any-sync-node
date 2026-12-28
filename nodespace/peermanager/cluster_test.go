@@ -447,7 +447,11 @@ func (c *cluster) requireStayDifferent(t *testing.T, spaceId string) {
 	t.Helper()
 	isSame := func(n *clusterNode) bool { return sameCopies(spaceId, c.nodes[0], n) }
 	require.Eventually(t, func() bool { return !slices.ContainsFunc(c.nodes[1:], isSame) }, waitTimeout, waitTick, "no change")
-	require.Never(t, func() bool { return slices.ContainsFunc(c.nodes[1:], isSame) }, time.Second, waitTick, "no update was dropped")
+	// not require.Never, whose last look may go on after its return
+	for range time.Second / waitTick {
+		time.Sleep(waitTick)
+		require.False(t, slices.ContainsFunc(c.nodes[1:], isSame), "no update was dropped")
+	}
 }
 
 type clusterConfig struct {

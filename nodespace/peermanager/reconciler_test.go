@@ -91,8 +91,9 @@ func TestReconciler_SyncUntilEqual(t *testing.T) {
 				fx.setHeads(tc.local, tc.remote)
 				fx.onSync = func(ctx context.Context, _ string) error {
 					peers, err := (&nodePeerManager{}).GetResponsiblePeers(ctx)
-					require.NoError(t, err)
-					require.Len(t, peers, 1)
+					if !assert.NoError(t, err) || !assert.Len(t, peers, 1) {
+						return err
+					}
 					assert.Equal(t, testPeer, peers[0].Id())
 					// the first sync has no effect, although it returns no error
 					if fx.synced == 2 {
@@ -119,7 +120,9 @@ func TestReconciler_ClosedSpaces(t *testing.T) {
 		synced, turns := make(map[string]bool), make(map[string]int)
 		fx.onSync = func(ctx context.Context, spaceId string) error {
 			peers, err := (&nodePeerManager{}).GetResponsiblePeers(ctx)
-			require.NoError(t, err)
+			if !assert.NoError(t, err) || !assert.Len(t, peers, 1) {
+				return err
+			}
 			fx.mu.Lock()
 			defer fx.mu.Unlock()
 			synced[peers[0].Id()+"/"+spaceId] = true
@@ -507,9 +510,12 @@ func TestReconciler_SyncEndsConnection(t *testing.T) {
 		}
 		fx.onSync = func(_ context.Context, spaceId string) error {
 			synced[spaceId]++
+			// the other space is due by then
+			time.Sleep(2 * time.Second)
 			fx.peer.closed.Store(true)
 			return nil
 		}
+		fx.peer.onCompare = func(string) { assert.False(t, fx.peer.IsClosed(), "the connection has ended") }
 		fx.spaceChanged(testSpace)
 		fx.sleep(time.Second)
 		fx.spaceChanged(testSpace + "2")
