@@ -136,6 +136,10 @@ func (s *spaceDeleter) processDeletionRecord(ctx context.Context, rec *coordinat
 		if err != nil && !errors.Is(err, spacestorage.ErrSpaceStorageMissing) && !errors.Is(err, archivestore.ErrNotFound) {
 			return err
 		}
+		if qErr := s.storageProvider.DeleteQuarantined(rec.SpaceId); qErr != nil {
+			// must not hold up the deletion of other spaces
+			log.Error("can't delete quarantined stores", zap.Error(qErr))
+		}
 		// remove a leftover archive object if any (restore keeps objects)
 		if aErr := s.archiveStore.Delete(ctx, rec.SpaceId); aErr != nil && !errors.Is(aErr, archivestore.ErrNotFound) && !errors.Is(aErr, archivestore.ErrDisabled) {
 			log.Warn("can't delete archive object", zap.Error(aErr))

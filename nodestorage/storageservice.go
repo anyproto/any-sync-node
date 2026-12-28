@@ -90,6 +90,8 @@ type NodeStorage interface {
 	// (preserved under <root>/.quarantine), e.g. before re-fetching a valid
 	// copy of a corrupted space from another node.
 	QuarantineSpace(ctx context.Context, spaceId string) (quarantinePath string, err error)
+	// DeleteQuarantined removes the quarantined stores of a deleted space.
+	DeleteQuarantined(spaceId string) (err error)
 }
 
 type StorageStats struct {
@@ -108,7 +110,10 @@ type archiveService interface {
 	Restore(ctx context.Context, spaceId string) error
 }
 
-const archiveCName = "node.archive"
+const (
+	archiveCName      = "node.archive"
+	quarantineDirName = ".quarantine"
+)
 
 type storageService struct {
 	rootPath        string
@@ -568,12 +573,31 @@ func (s *storageService) QuarantineSpace(ctx context.Context, spaceId string) (q
 
 // moveToQuarantine moves the store directory of a space aside; its db must be closed.
 func (s *storageService) moveToQuarantine(spaceId string) (quarantinePath string, err error) {
-	quarantineDir := filepath.Join(s.rootPath, ".quarantine")
+	quarantineDir := filepath.Join(s.rootPath, quarantineDirName)
 	if err = os.MkdirAll(quarantineDir, 0o755); err != nil {
 		return
 	}
 	quarantinePath = filepath.Join(quarantineDir, fmt.Sprintf("%s-%d", spaceId, time.Now().UnixNano()))
 	return quarantinePath, os.Rename(s.StoreDir(spaceId), quarantinePath)
+}
+
+// DeleteQuarantined is only for spaces that are really deleted. After a hand-off
+// the quarantined stores stay for the operator, so DeleteSpaceStorage keeps them.
+func (s *storageService) DeleteQuarantined(spaceId string) (err error) {
+	quarantineDir := filepath.Join(s.rootPath, quarantineDirName)
+	stores, err := os.ReadDir(quarantineDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, store := range stores {
+		if strings.HasPrefix(store.Name(), spaceId+"-") {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(quarantineDir, store.Name())))
+		}
+	}
+	return err
 }
 
 func (s *storageService) ForceRemove(id string) (err error) {

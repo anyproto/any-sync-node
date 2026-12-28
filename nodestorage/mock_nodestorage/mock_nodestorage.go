@@ -74,6 +74,20 @@ func (mr *MockNodeStorageMockRecorder) CreateSpaceStorage(ctx, payload any) *gom
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateSpaceStorage", reflect.TypeOf((*MockNodeStorage)(nil).CreateSpaceStorage), ctx, payload)
 }
 
+// DeleteQuarantined mocks base method.
+func (m *MockNodeStorage) DeleteQuarantined(spaceId string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteQuarantined", spaceId)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteQuarantined indicates an expected call of DeleteQuarantined.
+func (mr *MockNodeStorageMockRecorder) DeleteQuarantined(spaceId any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteQuarantined", reflect.TypeOf((*MockNodeStorage)(nil).DeleteQuarantined), spaceId)
+}
+
 // DeleteSpaceStorage mocks base method.
 func (m *MockNodeStorage) DeleteSpaceStorage(ctx context.Context, spaceId string) error {
 	m.ctrl.T.Helper()

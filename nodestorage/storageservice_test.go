@@ -628,6 +628,30 @@ func TestStorageService_loadFunc(t *testing.T) {
 	})
 }
 
+func TestStorageService_DeleteQuarantined(t *testing.T) {
+	ss := newStorageService(t)
+	defer ss.Close(ctx)
+	require.NoError(t, ss.DeleteQuarantined("no.quarantine"))
+	for _, id := range []string{"space.a", "space.a", "space.ab"} {
+		require.NoError(t, os.MkdirAll(ss.StoreDir(id), 0o755))
+		_, err := ss.QuarantineSpace(ctx, id)
+		require.NoError(t, err)
+	}
+	quarantined := func(id string) int {
+		stores, err := filepath.Glob(filepath.Join(ss.rootPath, ".quarantine", id+"-*"))
+		require.NoError(t, err)
+		return len(stores)
+	}
+
+	// also called after a hand-off
+	require.NoError(t, ss.DeleteSpaceStorage(ctx, "space.a"))
+	require.Equal(t, 2, quarantined("space.a"))
+
+	require.NoError(t, ss.DeleteQuarantined("space.a"))
+	assert.Zero(t, quarantined("space.a"))
+	assert.Equal(t, 1, quarantined("space.ab"))
+}
+
 func TestIsDamaged(t *testing.T) {
 	for _, code := range []sqlite.ResultCode{sqlite.ResultCorrupt, sqlite.ResultCorrupt | 3<<8 /* SQLITE_CORRUPT_INDEX */, sqlite.ResultNotADB} {
 		assert.True(t, isDamaged(fmt.Errorf("open: %w", code.ToError())), "%s", code)

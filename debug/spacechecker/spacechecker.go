@@ -14,6 +14,7 @@ import (
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/nodeconf"
+	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-node/nodestorage"
 )
@@ -117,6 +118,11 @@ func (s *spaceChecker) Fix(ctx context.Context, spaceId string) (Result, error) 
 				return res, fmt.Errorf("delete space storage: %w", err)
 			}
 			res.Log = append(res.Log, "fix: deleted space storage")
+		}
+		if err = s.storageService.DeleteQuarantined(spaceId); err != nil {
+			// the status must still say that the space is deleted
+			log.Error("can't delete quarantined stores", zap.String("spaceId", spaceId), zap.Error(err))
+			res.Log = append(res.Log, fmt.Sprintf("fix: can't delete quarantined stores: %s", err))
 		}
 		if localStatus != "removed" {
 			err = indexStorage.SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusRemove, "")

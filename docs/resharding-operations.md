@@ -134,8 +134,9 @@ emergencies only, it can produce partitions with no live source.
    `node_resharder_draining` → 0 and
    `node_resharder_moved` settles. Spot-check with the debug API if desired:
    all its spaces end in status `Moved` and its bucket prefix empties, except
-   for quarantined spaces: they have no status, which `spacechecker` shows as
-   `ok`, and the sweeper keeps their archive object if there is one.
+   for spaces whose db is in the quarantine: they have no status, which
+   `spacechecker` shows as `ok`, and the sweeper keeps their archive object if
+   there is one.
 4. Check `<storage-root>/.quarantine` for dbs that no current owner has: a
    damaged db is moved there instead of being handed off, and it goes with the
    node. Then shut the node down and decommission it. Leftover objects in its
@@ -201,7 +202,8 @@ client can bring it back. The debug RPC `ForceNodeSync` starts a node sync at
 once. If the archiver was the one to open the db, the space gets the status
 `Error` and the repairer pulls it; a client can't push it then. Any other error,
 such as a cancelled request, leaves the db alone, and so does damage that shows
-only after the db is open.
+only after the db is open. A copy that the node has just pulled is different: if
+its first open fails for any reason, it is removed, and the next owner is tried.
 
 The metrics below don't count the dbs quarantined this way, so alert on the log
 line. With the error `store has no collections` it is usually harmless: a client
@@ -216,10 +218,10 @@ Operator involvement is only needed for what the repairer refuses to touch:
 healthy owners already serve them; inspect with `spacechecker`, then clear
 or delete), persistent `node_repairer_errored > 0` (all replicas
 unreachable/broken — investigate the peers), and the `.quarantine` dir,
-which is never cleaned automatically: delete old entries after confirming
-the repaired spaces are healthy. Without another owner, the quarantined db can be
-the only copy of what other members wrote, even if a client has pushed the space
-again. A db stays there also when its space is deleted later.
+which is cleaned only when a space is deleted for good, not after a hand-off:
+delete old entries after confirming the repaired spaces are healthy. Without
+another owner, the quarantined db can be the only copy of what other members
+wrote, even if a client has pushed the space again.
 
 ## Safety properties (what the machinery guarantees)
 
