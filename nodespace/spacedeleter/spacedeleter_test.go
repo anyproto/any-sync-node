@@ -114,6 +114,46 @@ func TestSpaceDeleter_Run_Quarantined(t *testing.T) {
 	assert.DirExists(t, pending)
 }
 
+func TestSpaceDeleter_Run_RepeatedRecord(t *testing.T) {
+	fx := newSpaceDeleterFixture(t)
+	defer fx.stop(t)
+	fx.nodeConf.EXPECT().IsResponsible(gomock.Any()).Return(true).AnyTimes()
+	require.NoError(t, os.MkdirAll(fx.storage.StoreDir("space3"), 0o755))
+	quarantined, err := fx.storage.QuarantineSpace(ctx, "space3")
+	require.NoError(t, err)
+	// the node stopped before the end of the deletion
+	require.NoError(t, fx.storage.IndexStorage().SetSpaceStatus(ctx, "space3", nodestorage.SpaceStatusRemove, ""))
+
+	lg := mockDeletionLog("space3")
+	fx.coordClient.EXPECT().DeletionLog(gomock.Any(), "", logLimit).Return(lg, nil).AnyTimes()
+	close(fx.waiterChan)
+	<-fx.deleter.testChan
+
+	assert.NoDirExists(t, quarantined)
+	id, err := fx.storage.IndexStorage().DeletionLogId(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, lg[2].Id, id)
+}
+
+func TestSpaceDeleter_Run_AdoptedMeanwhile(t *testing.T) {
+	fx := newSpaceDeleterFixture(t)
+	defer fx.stop(t)
+	fx.nodeConf.EXPECT().IsResponsible(gomock.Any()).Return(true).AnyTimes()
+	fx.spaceService.EXPECT().EvictSpace("space3")
+	// an adoption that began before the deletion ends while the object is deleted
+	fx.deleteObject = func(ctx context.Context) error {
+		return fx.storage.IndexStorage().MarkArchivedRemote(ctx, "space3", "hash", 1, 1)
+	}
+	fx.coordClient.EXPECT().DeletionLog(gomock.Any(), "", logLimit).Return(mockDeletionLog("space3"), nil).AnyTimes()
+	close(fx.waiterChan)
+	<-fx.deleter.testChan
+
+	// the record isn't processed again
+	status, err := fx.storage.IndexStorage().SpaceStatus(ctx, "space3")
+	require.NoError(t, err)
+	assert.Equal(t, nodestorage.SpaceStatusRemove, status)
+}
+
 func TestSpaceDeleter_Run_QuarantineUnreadable(t *testing.T) {
 	fx := newSpaceDeleterFixture(t)
 	defer fx.stop(t)

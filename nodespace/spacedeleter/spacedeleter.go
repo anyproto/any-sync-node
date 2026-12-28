@@ -141,16 +141,15 @@ func (s *spaceDeleter) processDeletionRecord(ctx context.Context, rec *coordinat
 			// a loaded space would go on syncing without its db
 			s.spaceService.EvictSpace(rec.SpaceId)
 		}
-		if err != nil {
-			return err
-		}
+		return err
+	}
+	// finishRemove also runs for a record that is repeated, because the node
+	// stopped or the time was up
+	finishRemove := func() error {
 		if qErr := s.storageProvider.DeleteQuarantined(rec.SpaceId); qErr != nil {
 			// must not hold up the deletion of other spaces
 			log.Error("can't delete quarantined stores", zap.Error(qErr))
 		}
-		return nil
-	}
-	finishRemove := func() error {
 		// remove a leftover archive object if any (restore keeps objects)
 		if aErr := deleteObject(); aErr != nil {
 			if ctx.Err() != nil {
@@ -159,7 +158,8 @@ func (s *spaceDeleter) processDeletionRecord(ctx context.Context, rec *coordinat
 			}
 			log.Warn("can't delete archive object", zap.Error(aErr))
 		}
-		return s.deletionStorage.SetDeletionLogId(ctx, rec.Id)
+		// once more with the cursor: an adoption may have written Archived since
+		return s.deletionStorage.SetSpaceStatus(ctx, rec.SpaceId, nodestorage.SpaceStatusRemove, rec.Id)
 	}
 	if prevStatus == nodestorage.SpaceStatusRemove {
 		log.Debug("space is already removed")
