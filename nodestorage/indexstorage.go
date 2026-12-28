@@ -254,6 +254,9 @@ func (d *indexStorage) SetSpaceStatus(ctx context.Context, spaceId string, statu
 		}
 		return v, false, nil
 	}))
+	if err != nil {
+		return
+	}
 	return tx.Commit()
 }
 
