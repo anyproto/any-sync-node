@@ -119,7 +119,7 @@ func TestResharder_DrainSpace(t *testing.T) {
 				fx.spaceService.EXPECT().EvictSpace(spaceId)
 			}
 			// the object and the status stay
-			require.ErrorIs(t, fx.deleteLocal(ctx, spaceId, okEntry()), statusErr)
+			require.ErrorIs(t, fx.deleteLocal(ctx, spaceId), statusErr)
 		}
 	})
 	t.Run("stopped after the object is gone", func(t *testing.T) {
@@ -136,7 +136,7 @@ func TestResharder_DrainSpace(t *testing.T) {
 			func(ctx context.Context, _ string, _ nodestorage.SpaceStatus, _ ...nodestorage.SpaceStatus) (bool, error) {
 				return true, ctx.Err()
 			})
-		require.NoError(t, fx.deleteLocal(stopCtx, spaceId, archivedEntry()))
+		require.NoError(t, fx.deleteLocal(stopCtx, spaceId))
 	})
 	t.Run("archived without an object, deleted meanwhile", func(t *testing.T) {
 		fx := newFixture(t)
@@ -285,7 +285,7 @@ func TestResharder_DeleteLocal_StatusMeanwhile(t *testing.T) {
 			return index.SetSpaceStatus(ctx, spaceId, status, "")
 		})
 
-		require.NoError(t, fx.deleteLocal(ctx, spaceId, archivedEntry()))
+		require.NoError(t, fx.deleteLocal(ctx, spaceId))
 		got, err := index.SpaceStatus(ctx, spaceId)
 		require.NoError(t, err)
 		assert.Equal(t, want, got)

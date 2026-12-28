@@ -372,7 +372,7 @@ func (r *resharder) drainSpace(spaceId string) (ok bool, err error) {
 			if errors.Is(aErr, nodesyncproto.ErrSpaceDeleted) {
 				// the network deleted this space: drop the local copy
 				log.Info("drain: space is deleted by the network", zap.String("spaceId", spaceId))
-				return true, r.deleteLocal(ctx, spaceId, entry)
+				return true, r.deleteLocal(ctx, spaceId)
 			}
 			log.Debug("drain: adopt failed", zap.String("spaceId", spaceId), zap.String("peerId", peerId), zap.Error(aErr))
 			continue
@@ -404,10 +404,10 @@ func (r *resharder) drainSpace(spaceId string) (ok bool, err error) {
 		log.Info("drain: heads changed during handoff, retrying next cycle", zap.String("spaceId", spaceId))
 		return false, nil
 	}
-	return true, r.deleteLocal(ctx, spaceId, entry)
+	return true, r.deleteLocal(ctx, spaceId)
 }
 
-func (r *resharder) deleteLocal(ctx context.Context, spaceId string, entry nodestorage.SpaceStatusEntry) (err error) {
+func (r *resharder) deleteLocal(ctx context.Context, spaceId string) (err error) {
 	// the local copy goes first: once the object is gone, the node may adopt the
 	// space again and restore it. An Ok space is Moved together with its data, or
 	// it would be loaded again without them. Any other status stays until the

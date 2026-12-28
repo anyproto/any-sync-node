@@ -85,8 +85,8 @@ type NodeStorage interface {
 	StoreDir(spaceId string) (path string)
 	// DeleteSpaceStorage closes the space db, removes its directory and writes
 	// the final status. Nobody can open or create the space between the last two.
-	// SpaceStatusMoved replaces only Ok: the caller writes it over another status
-	// when the archive object is gone too.
+	// SpaceStatusMoved replaces only Ok or a missing status: the caller writes it
+	// over another one when the archive object is gone too.
 	// A loaded space is not unloaded: when closed is true, also with an error, it
 	// has no open db anymore and the caller evicts it.
 	DeleteSpaceStorage(ctx context.Context, spaceId string, status SpaceStatus) (closed bool, err error)
