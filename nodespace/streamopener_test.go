@@ -2,6 +2,7 @@ package nodespace
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -392,6 +393,17 @@ func TestStreamOpener_UnavailableSpace(t *testing.T) {
 			require.NoError(t, fx.opener.HandleMessage(ctx, testClientPeerId, newHeadUpdateMsg(t, spaceId, nil)))
 		})
 	}
+
+	t.Run("archived space that can't be restored closes the stream", func(t *testing.T) {
+		const spaceId = "archived.1"
+		ctx := peerProtoCtx(testClientPeerId, 14)
+		errRestore := errors.New("archive store: not found")
+		archive.EXPECT().Restore(gomock.Any(), spaceId).Return(errRestore)
+		fx.nodeConf.EXPECT().IsResponsible(spaceId).Return(true).AnyTimes()
+		require.NoError(t, storage.IndexStorage().SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusArchived, ""))
+
+		require.ErrorIs(t, fx.opener.HandleMessage(ctx, testClientPeerId, newHeadUpdateMsg(t, spaceId, nil)), errRestore)
+	})
 
 	t.Run("push of a deleted space", func(t *testing.T) {
 		ctx := peerProtoCtx(testClientPeerId, 14)
