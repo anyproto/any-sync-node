@@ -78,6 +78,9 @@ type NodeStorage interface {
 	AllSpaceIds() (ids []string, err error)
 	OnDeleteStorage(onDelete func(ctx context.Context, spaceId string))
 	OnWriteHash(onWrite func(ctx context.Context, spaceId, hash string))
+	// OnSpaceChange sets the callback for changes of spaces. It is called after the one of OnWriteHash,
+	// but not for IndexSpace, which only reads what the store has. There is only one, to be set before Run.
+	OnSpaceChange(onChange func(spaceId string))
 	StoreDir(spaceId string) (path string)
 	DeleteSpaceStorage(ctx context.Context, spaceId string) error
 	ForceRemove(id string) (err error)
@@ -122,6 +125,7 @@ type storageService struct {
 	indexStorage    IndexStorage
 	updater         *spaceUpdater
 	onWriteHash     func(ctx context.Context, spaceId, hash string)
+	onSpaceChange   func(spaceId string)
 	onDeleteStorage func(ctx context.Context, spaceId string)
 	currentSpaces   map[string]*storageContainer
 	mu              sync.Mutex
@@ -149,6 +153,11 @@ func (s *storageService) Init(a *app.App) (err error) {
 		if s.onWriteHash != nil {
 			for _, update := range updates {
 				s.onWriteHash(context.Background(), update.SpaceId, update.NewHash)
+			}
+		}
+		if s.onSpaceChange != nil {
+			for _, update := range updates {
+				s.onSpaceChange(update.SpaceId)
 			}
 		}
 	})
@@ -699,6 +708,10 @@ func (s *storageService) StoreDir(spaceId string) (path string) {
 
 func (s *storageService) OnWriteHash(onWrite func(ctx context.Context, spaceId string, hash string)) {
 	s.onWriteHash = onWrite
+}
+
+func (s *storageService) OnSpaceChange(onChange func(spaceId string)) {
+	s.onSpaceChange = onChange
 }
 
 func (s *storageService) OnDeleteStorage(onDelete func(ctx context.Context, spaceId string)) {

@@ -227,6 +227,18 @@ func (mr *MockNodeStorageMockRecorder) OnDeleteStorage(onDelete any) *gomock.Cal
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "OnDeleteStorage", reflect.TypeOf((*MockNodeStorage)(nil).OnDeleteStorage), onDelete)
 }
 
+// OnSpaceChange mocks base method.
+func (m *MockNodeStorage) OnSpaceChange(onChange func(string)) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "OnSpaceChange", onChange)
+}
+
+// OnSpaceChange indicates an expected call of OnSpaceChange.
+func (mr *MockNodeStorageMockRecorder) OnSpaceChange(onChange any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "OnSpaceChange", reflect.TypeOf((*MockNodeStorage)(nil).OnSpaceChange), onChange)
+}
+
 // OnWriteHash mocks base method.
 func (m *MockNodeStorage) OnWriteHash(onWrite func(context.Context, string, string)) {
 	m.ctrl.T.Helper()
