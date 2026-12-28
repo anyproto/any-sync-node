@@ -202,3 +202,28 @@ func TestArchive_QueueRestore(t *testing.T) {
 		t.Fatal("eager restore was not triggered")
 	}
 }
+
+func TestArchive_sweepDecision(t *testing.T) {
+	const spaceId = "space.id"
+	for name, tt := range map[string]struct {
+		entry        nodestorage.SpaceStatusEntry
+		exists, want bool
+	}{
+		"live":              {exists: true, want: true},
+		"no db":             {},
+		"db is not indexed": {entry: nodestorage.SpaceStatusEntry{Unindexed: true}, exists: true},
+		"archived":          {entry: nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusArchived}, exists: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			storage := mock_nodestorage.NewMockNodeStorage(ctrl)
+			index := mock_nodestorage.NewMockIndexStorage(ctrl)
+			index.EXPECT().SpaceStatusEntry(ctx, spaceId).Return(tt.entry, nil)
+			storage.EXPECT().SpaceExists(spaceId).Return(tt.exists).AnyTimes()
+
+			remove, err := (&archive{storageProvider: storage}).sweepDecision(ctx, index, spaceId, 0)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, remove)
+		})
+	}
+}

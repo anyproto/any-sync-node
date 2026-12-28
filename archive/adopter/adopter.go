@@ -173,7 +173,7 @@ func (ad *adopter) AdoptArchive(ctx context.Context, req *nodesyncproto.AdoptArc
 // diverged copy could be older than the sender's and must not justify its
 // deletion.
 func alreadyHaveResponse(entry nodestorage.SpaceStatusEntry, req *nodesyncproto.AdoptArchiveRequest) *nodesyncproto.AdoptArchiveResponse {
-	if entry.NewHash == req.NewHash {
+	if entry.NewHash == req.NewHash && !entry.Unindexed {
 		return &nodesyncproto.AdoptArchiveResponse{
 			Result: nodesyncproto.AdoptArchiveResult_AdoptArchiveAlreadyHaveSame,
 		}

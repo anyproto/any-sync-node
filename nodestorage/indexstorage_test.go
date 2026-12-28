@@ -220,19 +220,24 @@ func TestIndexStorage_Unindex(t *testing.T) {
 	require.NoError(t, fx.UpdateHash(ctx, SpaceUpdate{SpaceId: "space1", NewHash: "hash"}))
 	require.NoError(t, fx.Unindex(ctx, "space1"))
 	assert.Empty(t, hashes())
-	// a new copy must not be refused
-	status, err := fx.SpaceStatus(ctx, "space1")
+	// a new copy must not be refused, nor taken for the lost store
+	entry, err := fx.SpaceStatusEntry(ctx, "space1")
 	require.NoError(t, err)
-	assert.Equal(t, SpaceStatusOk, status)
+	assert.Equal(t, SpaceStatusOk, entry.Status)
+	assert.True(t, entry.Unindexed)
+	assert.Empty(t, entry.NewHash)
 
 	require.NoError(t, fx.UpdateHash(ctx, SpaceUpdate{SpaceId: "space1", NewHash: "newHash"}))
 	assert.Equal(t, map[string]string{"space1": "newHash"}, hashes())
+	entry, err = fx.SpaceStatusEntry(ctx, "space1")
+	require.NoError(t, err)
+	assert.False(t, entry.Unindexed)
 
 	for _, other := range []SpaceStatus{SpaceStatusRemove, SpaceStatusRemovePrepare, SpaceStatusArchived, SpaceStatusError} {
 		require.NoError(t, fx.SetSpaceStatus(ctx, "space1", other, ""))
 		require.Error(t, fx.Unindex(ctx, "space1"))
 		require.Error(t, fx.DeleteSpaceEntry(ctx, "space1"))
-		status, err = fx.SpaceStatus(ctx, "space1")
+		status, err := fx.SpaceStatus(ctx, "space1")
 		require.NoError(t, err)
 		assert.Equal(t, other, status)
 	}

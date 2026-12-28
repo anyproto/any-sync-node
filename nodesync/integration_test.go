@@ -110,6 +110,7 @@ func TestIntegration_NotIndexedStore(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, neighbour.app.Close(ctx)) })
 	node.start(t)
 	t.Cleanup(func() { require.NoError(t, node.app.Close(ctx)) })
+	require.True(t, node.storage.SpaceExists(spaceId))
 	require.NoError(t, node.storage.ForceRemove(spaceId))
 	require.NoError(t, node.storage.IndexStorage().DeleteSpaceEntry(ctx, spaceId))
 	require.NoError(t, node.head.DeleteHeads(spaceId))

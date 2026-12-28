@@ -2,11 +2,15 @@ package resharder
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"testing"
 
 	anystore "github.com/anyproto/any-store"
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -169,6 +173,38 @@ func TestResharder_DrainSpace(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, ok)
 	})
+	t.Run("entry without a db: marked as moved", func(t *testing.T) {
+		fx := newFixture(t)
+		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{NewHash: "hash"}, nil).Times(2)
+		fx.nodeConf.EXPECT().IsResponsible(spaceId).Return(false)
+		fx.storage.EXPECT().SpaceExists(spaceId).Return(false)
+		fx.indexStorage.EXPECT().SetSpaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved, "").Return(nil)
+
+		ok, err := fx.drainSpace(spaceId)
+		require.NoError(t, err)
+		assert.True(t, ok)
+	})
+	t.Run("changed meanwhile: not marked as moved", func(t *testing.T) {
+		for name, cur := range map[string]nodestorage.SpaceStatusEntry{
+			"quarantined":                 {Unindexed: true},
+			"quarantined by the archiver": {Status: nodestorage.SpaceStatusError, NewHash: "hash"},
+			"deleted":                     {Status: nodestorage.SpaceStatusRemovePrepare, NewHash: "hash"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				fx := newFixture(t)
+				gomock.InOrder(
+					fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{NewHash: "hash"}, nil),
+					fx.storage.EXPECT().SpaceExists(spaceId).Return(false),
+					fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(cur, nil),
+				)
+				fx.nodeConf.EXPECT().IsResponsible(spaceId).Return(false)
+
+				ok, err := fx.drainSpace(spaceId)
+				require.NoError(t, err)
+				assert.True(t, ok)
+			})
+		}
+	})
 	t.Run("statuses out of scope are skipped", func(t *testing.T) {
 		fx := newFixture(t)
 		e := okEntry()
@@ -182,8 +218,20 @@ func TestResharder_DrainSpace(t *testing.T) {
 
 func TestResharder_DrainCycle(t *testing.T) {
 	fx := newFixture(t)
-	// no unindexed dirs
-	fx.storage.EXPECT().AllSpaceIds().Return(nil, nil)
+	dirs := map[string]nodestorage.SpaceStatusEntry{
+		"indexed.id":   {},
+		"archived.id":  {Status: nodestorage.SpaceStatusArchived},
+		"unindexed.id": {Unindexed: true},
+		"damaged.id":   {Unindexed: true},
+	}
+	fx.storage.EXPECT().AllSpaceIds().Return(append(slices.Collect(maps.Keys(dirs)), "notresponsible"), nil)
+	fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), "notresponsible").Return(nodestorage.SpaceStatusEntry{}, anystore.ErrDocNotFound)
+	fx.storage.EXPECT().IndexSpace(gomock.Any(), "notresponsible", true).Return(spacestorage.ErrSpaceStorageMissing)
+	for id, entry := range dirs {
+		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), id).Return(entry, nil)
+	}
+	fx.storage.EXPECT().IndexSpace(gomock.Any(), "unindexed.id", true).Return(nil)
+	fx.storage.EXPECT().IndexSpace(gomock.Any(), "damaged.id", true).Return(errors.New("can't quarantine"))
 	// two spaces in the index: one responsible, one not
 	fx.indexStorage.EXPECT().ReadHashes(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, iter func(nodestorage.SpaceUpdate) (bool, error)) error {
@@ -198,6 +246,8 @@ func TestResharder_DrainCycle(t *testing.T) {
 
 	fx.drainCycle()
 	assert.Equal(t, uint32(1), fx.stat.draining.Load())
+	// damaged.id and the missing entry of the drained space
+	assert.EqualValues(t, 2, fx.stat.errors.Load())
 }
 
 type fixture struct {

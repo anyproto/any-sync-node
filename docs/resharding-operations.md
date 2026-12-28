@@ -139,7 +139,8 @@ emergencies only, it can produce partitions with no live source.
    there is one.
 4. Check `<storage-root>/.quarantine` for dbs that no current owner has: a
    damaged db is moved there instead of being handed off, and it goes with the
-   node. Then shut the node down and decommission it. Leftover objects in its
+   node. If `node_resharder_errors` still grows, look for `can't index unindexed
+   space dir` in the log: such a db isn't handed off either. Then shut the node down and decommission it. Leftover objects in its
    prefix (if any) are collected by the daily archive sweep after the age guard.
 
 ## Replacing a node

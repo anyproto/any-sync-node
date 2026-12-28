@@ -18,8 +18,12 @@ import (
 type SpaceStatus int
 
 type SpaceStatusEntry struct {
-	SpaceId                 string
-	Status                  SpaceStatus
+	SpaceId string
+	Status  SpaceStatus
+	// Unindexed: the entry has no status, which reads as Ok, for example after
+	// Unindex. NewHash is empty then, because the last hash says nothing about a
+	// store that is there now.
+	Unindexed               bool
 	Error                   string
 	NewHash                 string
 	LastAccess              time.Time
@@ -196,11 +200,15 @@ func (d *indexStorage) SpaceStatusEntry(ctx context.Context, spaceId string) (en
 	entry = SpaceStatusEntry{
 		SpaceId:                 spaceId,
 		Status:                  SpaceStatus(v.GetInt(statusKey)),
+		Unindexed:               v.Get(statusKey) == nil,
 		Error:                   v.GetString(errorKey),
 		NewHash:                 v.GetString(newHashKey),
 		LastAccess:              time.Unix(int64(v.GetInt(lastAccessKey)), 0),
 		ArchiveSizeCompressed:   int64(v.GetInt(archiveSizeCompressedKey)),
 		ArchiveSizeUncompressed: int64(v.GetInt(archiveSizeUncompressedKey)),
+	}
+	if entry.Unindexed {
+		entry.NewHash = ""
 	}
 	return entry, nil
 }
