@@ -52,7 +52,7 @@ func (s *streamOpener) Name() (name string) {
 func (s *streamOpener) OpenStream(ctx context.Context, p peer.Peer) (stream drpc.Stream, tags []string, queueSize int, err error) {
 	log.DebugCtx(ctx, "open outgoing stream", zap.String("peerId", p.Id()))
 	ctx = peer.CtxWithPeerId(ctx, p.Id())
-	conn, err := p.AcquireDrpcConn(ctx)
+	conn, err := AcquireStreamConn(ctx, p)
 	if err != nil {
 		return
 	}

@@ -22,6 +22,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/util/slice"
+	"github.com/anyproto/go-sqlite"
 	"go.uber.org/zap"
 )
 
@@ -34,6 +35,8 @@ var (
 	ErrSpaceIdIsEmpty          = errors.New("space id is empty")
 	ErrDoesntSupportSpaceStats = errors.New("doesn't support nodestorage.ObjectSpaceStats")
 	ErrDeleted                 = errors.New("space storage deleted")
+
+	errNoCollections = errors.New("store has no collections")
 )
 
 func New() NodeStorage {
@@ -68,12 +71,17 @@ type NodeStorage interface {
 	IndexStorage() IndexStorage
 	IndexSpace(ctx context.Context, spaceId string, setHead bool) error
 	SpaceStorage(ctx context.Context, spaceId string) (spacestorage.SpaceStorage, error)
+	// TryLockAndDo runs do, which fetches the store of a missing space, and opens
+	// the store. If it can't be opened, it is removed.
 	TryLockAndDo(ctx context.Context, spaceId string, do DoFunc) (err error)
 	TryLockAndOpenDb(ctx context.Context, spaceId string, do DoAfterOpenFunc) (err error)
 	DumpStorage(ctx context.Context, id string, do func(path string) error) (err error)
 	AllSpaceIds() (ids []string, err error)
 	OnDeleteStorage(onDelete func(ctx context.Context, spaceId string))
 	OnWriteHash(onWrite func(ctx context.Context, spaceId, hash string))
+	// OnSpaceChange sets the callback for changes of spaces. It is called after the one of OnWriteHash,
+	// but not for IndexSpace, which only reads what the store has. There is only one, to be set before Run.
+	OnSpaceChange(onChange func(spaceId string))
 	StoreDir(spaceId string) (path string)
 	// DeleteSpaceStorage closes the space db, removes its directory and writes
 	// the final status. Nobody can open or create the space between the last two.
@@ -92,6 +100,8 @@ type NodeStorage interface {
 	// (preserved under <root>/.quarantine), e.g. before re-fetching a valid
 	// copy of a corrupted space from another node.
 	QuarantineSpace(ctx context.Context, spaceId string) (quarantinePath string, err error)
+	// DeleteQuarantined removes the quarantined stores of a deleted space.
+	DeleteQuarantined(spaceId string) (err error)
 }
 
 type StorageStats struct {
@@ -110,7 +120,10 @@ type archiveService interface {
 	Restore(ctx context.Context, spaceId string) error
 }
 
-const archiveCName = "node.archive"
+const (
+	archiveCName      = "node.archive"
+	quarantineDirName = ".quarantine"
+)
 
 type storageService struct {
 	rootPath        string
@@ -119,6 +132,7 @@ type storageService struct {
 	indexStorage    IndexStorage
 	updater         *spaceUpdater
 	onWriteHash     func(ctx context.Context, spaceId, hash string)
+	onSpaceChange   func(spaceId string)
 	onDeleteStorage func(ctx context.Context, spaceId string)
 	currentSpaces   map[string]*storageContainer
 	mu              sync.Mutex
@@ -132,6 +146,9 @@ func (s *storageService) Init(a *app.App) (err error) {
 	if s.synchronous, err = cfg.anyStoreSynchronous(); err != nil {
 		return err
 	}
+	if s.synchronous == "off" {
+		log.Warn("storage.anyStoreSynchronous is off: a power loss or a host crash can corrupt space stores; use normal or full")
+	}
 	s.archive = a.MustComponent(archiveCName).(archiveService)
 	s.updater = newSpaceUpdater(func(updates []SpaceUpdate) {
 		if s.indexStorage == nil {
@@ -143,6 +160,11 @@ func (s *storageService) Init(a *app.App) (err error) {
 		if s.onWriteHash != nil {
 			for _, update := range updates {
 				s.onWriteHash(context.Background(), update.SpaceId, update.NewHash)
+			}
+		}
+		if s.onSpaceChange != nil {
+			for _, update := range updates {
+				s.onSpaceChange(update.SpaceId)
 			}
 		}
 	})
@@ -267,6 +289,22 @@ func (s *storageService) openDb(ctx context.Context, id string) (db anystore.DB,
 	return anystore.Open(ctx, dbPath, anyStoreConfig(s.synchronous))
 }
 
+// openNonEmptyDb opens the store of an existing space, which has collections.
+func (s *storageService) openNonEmptyDb(ctx context.Context, id string) (db anystore.DB, err error) {
+	if db, err = s.openDb(ctx, id); err != nil {
+		return nil, err
+	}
+	collNames, err := db.GetCollectionNames(ctx)
+	if err == nil && len(collNames) == 0 {
+		err = errNoCollections
+	}
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
 func (s *storageService) createDb(ctx context.Context, id string) (db anystore.DB, err error) {
 	dirPath := s.StoreDir(id)
 	err = os.MkdirAll(dirPath, 0755)
@@ -285,8 +323,9 @@ const (
 
 func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.Object, err error) {
 	var (
-		info string
-		cont *storageContainer
+		info    string
+		fetched bool
+		cont    *storageContainer
 	)
 	defer func() {
 		if cont != nil {
@@ -322,6 +361,7 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 			return nil, err
 		}
 		info = debugInfoIsAfterDo
+		fetched = true
 		// continue to open
 	} else if ctx.Value(createKeyVal) != nil {
 		if s.SpaceExists(id) {
@@ -337,15 +377,13 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 	} else {
 		info = debugInfoIsOpen
 	}
-	// we assume that the database is not empty
-	db, err := s.openDb(ctx, id)
+	db, err := s.openNonEmptyDb(ctx, id)
 	if err != nil {
-		return nil, err
-	}
-	collNames, err := db.GetCollectionNames(ctx)
-	if len(collNames) == 0 {
-		_ = os.RemoveAll(s.StoreDir(id))
-		return nil, spacestorage.ErrSpaceStorageMissing
+		if fetched {
+			// a copy that stays would block fetching the space from the next owner
+			return nil, errors.Join(err, os.RemoveAll(s.StoreDir(id)))
+		}
+		return nil, s.dropIfDamaged(ctx, id, err)
 	}
 	cont = newStorageContainer(db, id)
 
@@ -356,6 +394,39 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 		}
 	}
 	return cont, nil
+}
+
+// isDamaged reports whether err proves that a store can't be used. Any other
+// error can be temporary, for example when the ctx was cancelled.
+func isDamaged(err error) bool {
+	switch sqlite.ErrCode(err).ToPrimary() {
+	case sqlite.ResultCorrupt, sqlite.ResultNotADB:
+		return true
+	}
+	return errors.Is(err, errNoCollections)
+}
+
+// dropIfDamaged moves a damaged store to the quarantine and returns
+// ErrSpaceStorageMissing: node sync then pulls the space from another owner, or
+// a client pushes it. The index goes first, because with it the node would still
+// look in sync. If that fails, the store stays and the next open tries again.
+// Any other cause is returned as it is.
+func (s *storageService) dropIfDamaged(ctx context.Context, id string, cause error) error {
+	if !isDamaged(cause) {
+		return cause
+	}
+	if err := s.indexStorage.Unindex(ctx, id); err != nil {
+		return fmt.Errorf("%w; can't unindex the damaged store: %w", cause, err)
+	}
+	if s.onDeleteStorage != nil {
+		s.onDeleteStorage(ctx, id)
+	}
+	quarantinePath, err := s.moveToQuarantine(id)
+	if err != nil {
+		return fmt.Errorf("%w; can't quarantine the damaged store: %w", cause, err)
+	}
+	log.Error("damaged space store quarantined", zap.String("spaceId", id), zap.String("path", quarantinePath), zap.Error(cause))
+	return spacestorage.ErrSpaceStorageMissing
 }
 
 func (s *storageService) get(ctx context.Context, id string) (container *storageContainer, err error) {
@@ -521,18 +592,42 @@ func (s *storageService) QuarantineSpace(ctx context.Context, spaceId string) (q
 	if err = s.ForceRemove(spaceId); err != nil {
 		return
 	}
-	quarantineDir := filepath.Join(s.rootPath, ".quarantine")
-	if err = os.MkdirAll(quarantineDir, 0o755); err != nil {
-		return
-	}
-	quarantinePath = filepath.Join(quarantineDir, fmt.Sprintf("%s-%d", spaceId, time.Now().UnixNano()))
-	if err = os.Rename(s.StoreDir(spaceId), quarantinePath); err != nil {
+	if quarantinePath, err = s.moveToQuarantine(spaceId); err != nil {
 		return
 	}
 	if s.onDeleteStorage != nil {
 		s.onDeleteStorage(ctx, spaceId)
 	}
 	return
+}
+
+// moveToQuarantine moves the store directory of a space aside; its db must be closed.
+func (s *storageService) moveToQuarantine(spaceId string) (quarantinePath string, err error) {
+	quarantineDir := filepath.Join(s.rootPath, quarantineDirName)
+	if err = os.MkdirAll(quarantineDir, 0o755); err != nil {
+		return
+	}
+	quarantinePath = filepath.Join(quarantineDir, fmt.Sprintf("%s-%d", spaceId, time.Now().UnixNano()))
+	return quarantinePath, os.Rename(s.StoreDir(spaceId), quarantinePath)
+}
+
+// DeleteQuarantined is only for spaces that are really deleted. After a hand-off
+// the quarantined stores stay for the operator, so DeleteSpaceStorage keeps them.
+func (s *storageService) DeleteQuarantined(spaceId string) (err error) {
+	quarantineDir := filepath.Join(s.rootPath, quarantineDirName)
+	stores, err := os.ReadDir(quarantineDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, store := range stores {
+		if strings.HasPrefix(store.Name(), spaceId+"-") {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(quarantineDir, store.Name())))
+		}
+	}
+	return err
 }
 
 func (s *storageService) ForceRemove(id string) (err error) {
@@ -659,6 +754,10 @@ func (s *storageService) StoreDir(spaceId string) (path string) {
 
 func (s *storageService) OnWriteHash(onWrite func(ctx context.Context, spaceId string, hash string)) {
 	s.onWriteHash = onWrite
+}
+
+func (s *storageService) OnSpaceChange(onChange func(spaceId string)) {
+	s.onSpaceChange = onChange
 }
 
 func (s *storageService) OnDeleteStorage(onDelete func(ctx context.Context, spaceId string)) {

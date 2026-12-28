@@ -11,8 +11,10 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -425,6 +427,293 @@ func TestStorageService_TryLockAndOpenDb(t *testing.T) {
 	})
 }
 
+// stepCtx cancels itself on the cancelAt-th call of Done, so a call can be
+// cancelled at each of its looks at the ctx, without timing. With cancelAt 0 it
+// only counts them.
+type stepCtx struct {
+	context.Context
+	cancel   context.CancelFunc
+	cancelAt int
+	steps    int
+}
+
+func newStepCtx(cancelAt int) *stepCtx {
+	c := &stepCtx{cancelAt: cancelAt}
+	c.Context, c.cancel = context.WithCancel(ctx)
+	return c
+}
+
+func (c *stepCtx) Done() <-chan struct{} {
+	if c.steps++; c.steps == c.cancelAt {
+		c.cancel()
+	}
+	return c.Context.Done()
+}
+
+// breakCollectionList zeroes everything but the first page: the db still opens,
+// but any-store can't read its list of collections.
+func breakCollectionList(t *testing.T, dbPath string) {
+	t.Helper()
+	file, err := os.Stat(dbPath)
+	require.NoError(t, err)
+	require.NoError(t, os.Truncate(dbPath, 4096))
+	require.NoError(t, os.Truncate(dbPath, file.Size()))
+}
+
+// isOpen reports whether the process has the file open, even if it is removed.
+func isOpen(t *testing.T, file os.FileInfo) bool {
+	t.Helper()
+	want := file.Sys().(*syscall.Stat_t)
+	dir, err := os.Open("/dev/fd")
+	require.NoError(t, err)
+	defer dir.Close()
+	// names only: os.ReadDir also stats the entries and can fail on macOS (go.dev/issue/80143)
+	fds, err := dir.Readdirnames(-1)
+	require.NoError(t, err)
+	return slices.ContainsFunc(fds, func(name string) bool {
+		fd, err := strconv.Atoi(name)
+		require.NoError(t, err)
+		var got syscall.Stat_t
+		return syscall.Fstat(fd, &got) == nil && got.Dev == want.Dev && got.Ino == want.Ino
+	})
+}
+
+func TestStorageService_loadFunc(t *testing.T) {
+	newClosedStore := func(t *testing.T, ss *storageService) (spaceId string, file os.FileInfo) {
+		store, err := ss.CreateSpaceStorage(ctx, NewStorageCreatePayload(t))
+		require.NoError(t, err)
+		require.NoError(t, ss.ForceRemove(store.Id()))
+		file, err = os.Stat(filepath.Join(ss.StoreDir(store.Id()), "store.db"))
+		require.NoError(t, err)
+		return store.Id(), file
+	}
+
+	t.Run("a cancelled load keeps the store", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		spaceId, file := newClosedStore(t, ss)
+		// Unindex would fail with the cancelled ctx and hide a wrong verdict
+		require.NoError(t, ss.indexStorage.UpdateHash(ctx, SpaceUpdate{SpaceId: spaceId, NewHash: "hash"}))
+		index := &indexSpy{IndexStorage: ss.indexStorage}
+		ss.indexStorage = index
+
+		// loadFunc is called directly: ocache derives its own ctx from the caller's
+		uncancelled := newStepCtx(0)
+		defer uncancelled.cancel()
+		cont, err := ss.loadFunc(uncancelled, spaceId)
+		require.NoError(t, err)
+		require.True(t, isOpen(t, file))
+		require.NoError(t, cont.Close())
+		require.NotZero(t, uncancelled.steps)
+
+		for step := 1; step <= uncancelled.steps; step++ {
+			_, err = ss.loadFunc(newStepCtx(step), spaceId)
+			require.Error(t, err, "step %d", step)
+			assert.NotErrorIs(t, err, spacestorage.ErrSpaceStorageMissing, "step %d", step)
+			assert.False(t, isOpen(t, file), "step %d: the db is left open", step)
+			require.True(t, ss.SpaceExists(spaceId), "step %d of %d: the store is gone", step, uncancelled.steps)
+			require.Zero(t, index.unindexCalls, "step %d: taken for a damaged store: %v", step, err)
+		}
+		entry, err := ss.indexStorage.SpaceStatusEntry(ctx, spaceId)
+		require.NoError(t, err)
+		assert.Equal(t, SpaceStatusOk, entry.Status)
+		assert.Equal(t, "hash", entry.NewHash)
+
+		reopened, err := ss.WaitSpaceStorage(ctx, spaceId)
+		require.NoError(t, err)
+		require.NoError(t, reopened.Close(ctx))
+	})
+	damages := map[string]func(t *testing.T, dbPath string){
+		"unreadable list of collections": breakCollectionList,
+		"not a database": func(t *testing.T, dbPath string) {
+			require.NoError(t, os.WriteFile(dbPath, []byte("this is not a sqlite database"), 0o644))
+		},
+		"no collections": func(t *testing.T, dbPath string) {
+			require.NoError(t, os.Remove(dbPath))
+			db, err := anystore.Open(ctx, dbPath, nil)
+			require.NoError(t, err)
+			require.NoError(t, db.Close())
+		},
+	}
+	for name, damage := range damages {
+		t.Run("a damaged store is quarantined and the space is missing: "+name, func(t *testing.T) {
+			ss := newStorageService(t)
+			defer ss.Close(ctx)
+			spaceId, _ := newClosedStore(t, ss)
+			require.NoError(t, ss.IndexStorage().UpdateHash(ctx, SpaceUpdate{SpaceId: spaceId, NewHash: "hash"}))
+			var forgotten []string
+			ss.OnDeleteStorage(func(_ context.Context, id string) { forgotten = append(forgotten, id) })
+			dbPath := filepath.Join(ss.StoreDir(spaceId), "store.db")
+			damage(t, dbPath)
+			file, err := os.Stat(dbPath)
+			require.NoError(t, err)
+
+			_, err = ss.WaitSpaceStorage(ctx, spaceId)
+			require.ErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
+			assert.NoDirExists(t, ss.StoreDir(spaceId))
+			assert.False(t, isOpen(t, file))
+			assert.Equal(t, []string{spaceId}, forgotten)
+			require.NoError(t, ss.IndexStorage().ReadHashes(ctx, func(update SpaceUpdate) (bool, error) {
+				t.Errorf("%s is still indexed", update.SpaceId)
+				return true, nil
+			}))
+			quarantined, err := filepath.Glob(filepath.Join(ss.rootPath, ".quarantine", spaceId+"-*", "store.db"))
+			require.NoError(t, err)
+			require.Len(t, quarantined, 1)
+			kept, err := os.Stat(quarantined[0])
+			require.NoError(t, err)
+			assert.True(t, os.SameFile(file, kept))
+		})
+	}
+	for name, damage := range damages {
+		t.Run("a damaged fetched copy is removed and the next one is taken: "+name, func(t *testing.T) {
+			ss := newStorageService(t)
+			defer ss.Close(ctx)
+			spaceId, _ := newClosedStore(t, ss)
+			healthy := filepath.Join(t.TempDir(), "healthy")
+			require.NoError(t, os.Rename(ss.StoreDir(spaceId), healthy))
+			fetch := func() error { return os.CopyFS(ss.StoreDir(spaceId), os.DirFS(healthy)) }
+
+			err := ss.TryLockAndDo(ctx, spaceId, func() error {
+				if err := fetch(); err != nil {
+					return err
+				}
+				damage(t, filepath.Join(ss.StoreDir(spaceId), "store.db"))
+				return nil
+			})
+			require.Error(t, err)
+			assert.NoDirExists(t, ss.StoreDir(spaceId))
+			// it isn't the node's own data, and its owner still has it
+			assert.NoDirExists(t, filepath.Join(ss.rootPath, ".quarantine"))
+
+			require.NoError(t, ss.TryLockAndDo(ctx, spaceId, fetch))
+			assert.True(t, ss.SpaceExists(spaceId))
+		})
+	}
+	t.Run("a fetched copy is removed when its first open is cancelled", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		spaceId, _ := newClosedStore(t, ss)
+		fetched := filepath.Join(t.TempDir(), "fetched")
+		require.NoError(t, os.Rename(ss.StoreDir(spaceId), fetched))
+		loadCtx, cancel := context.WithCancel(ctx)
+
+		_, err := ss.loadFunc(context.WithValue(loadCtx, doKeyVal, func() error {
+			defer cancel()
+			return os.Rename(fetched, ss.StoreDir(spaceId))
+		}), spaceId)
+		require.Error(t, err)
+		assert.NoDirExists(t, ss.StoreDir(spaceId))
+	})
+	t.Run("a damaged store from the archive is quarantined", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		spaceId, _ := newClosedStore(t, ss)
+		require.NoError(t, ss.IndexStorage().SetSpaceStatus(ctx, spaceId, SpaceStatusArchived, ""))
+		ss.archive.(*mock_archive.MockArchive).EXPECT().Restore(gomock.Any(), spaceId).DoAndReturn(func(ctx context.Context, _ string) error {
+			breakCollectionList(t, filepath.Join(ss.StoreDir(spaceId), "store.db"))
+			return ss.IndexStorage().SetSpaceStatus(ctx, spaceId, SpaceStatusOk, "")
+		})
+
+		// the second open must not restore it again
+		for range 2 {
+			_, err := ss.WaitSpaceStorage(ctx, spaceId)
+			require.ErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
+			assert.NoDirExists(t, ss.StoreDir(spaceId))
+		}
+		quarantined, err := os.ReadDir(filepath.Join(ss.rootPath, ".quarantine"))
+		require.NoError(t, err)
+		assert.Len(t, quarantined, 1)
+	})
+	t.Run("a damaged store stays while it can't be unindexed", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		spaceId, _ := newClosedStore(t, ss)
+		breakCollectionList(t, filepath.Join(ss.StoreDir(spaceId), "store.db"))
+		// a deletion that comes in after the load looked at the status
+		index := ss.indexStorage
+		ss.indexStorage = &indexSpy{IndexStorage: index, beforeUnindex: func() {
+			require.NoError(t, index.SetSpaceStatus(ctx, spaceId, SpaceStatusRemovePrepare, ""))
+		}}
+		ss.OnDeleteStorage(func(context.Context, string) { t.Error("the head is deleted") })
+
+		_, err := ss.WaitSpaceStorage(ctx, spaceId)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
+		assert.True(t, ss.SpaceExists(spaceId))
+		status, err := index.SpaceStatus(ctx, spaceId)
+		require.NoError(t, err)
+		assert.Equal(t, SpaceStatusRemovePrepare, status)
+	})
+	t.Run("a damaged store that can't be moved is not missing", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		spaceId, _ := newClosedStore(t, ss)
+		breakCollectionList(t, filepath.Join(ss.StoreDir(spaceId), "store.db"))
+		quarantine := filepath.Join(ss.rootPath, ".quarantine")
+		require.NoError(t, os.WriteFile(quarantine, nil, 0o644))
+
+		_, err := ss.WaitSpaceStorage(ctx, spaceId)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
+		assert.True(t, ss.SpaceExists(spaceId))
+
+		// the next open tries again
+		require.NoError(t, os.Remove(quarantine))
+		_, err = ss.WaitSpaceStorage(ctx, spaceId)
+		require.ErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
+	})
+}
+
+func TestStorageService_DeleteQuarantined(t *testing.T) {
+	ss := newStorageService(t)
+	defer ss.Close(ctx)
+	require.NoError(t, ss.DeleteQuarantined("no.quarantine"))
+	for _, id := range []string{"space.a", "space.a", "space.ab"} {
+		require.NoError(t, os.MkdirAll(ss.StoreDir(id), 0o755))
+		_, err := ss.QuarantineSpace(ctx, id)
+		require.NoError(t, err)
+	}
+	quarantined := func(id string) int {
+		stores, err := filepath.Glob(filepath.Join(ss.rootPath, ".quarantine", id+"-*"))
+		require.NoError(t, err)
+		return len(stores)
+	}
+
+	// also called after a hand-off
+	_, err := ss.DeleteSpaceStorage(ctx, "space.a", SpaceStatusMoved)
+	require.NoError(t, err)
+	require.Equal(t, 2, quarantined("space.a"))
+
+	require.NoError(t, ss.DeleteQuarantined("space.a"))
+	assert.Zero(t, quarantined("space.a"))
+	assert.Equal(t, 1, quarantined("space.ab"))
+}
+
+func TestIsDamaged(t *testing.T) {
+	for _, code := range []sqlite.ResultCode{sqlite.ResultCorrupt, sqlite.ResultCorrupt | 3<<8 /* SQLITE_CORRUPT_INDEX */, sqlite.ResultNotADB} {
+		assert.True(t, isDamaged(fmt.Errorf("open: %w", code.ToError())), "%s", code)
+	}
+	for _, code := range []sqlite.ResultCode{sqlite.ResultInterrupt, sqlite.ResultBusy, sqlite.ResultIOErr, sqlite.ResultFull, sqlite.ResultCantOpen} {
+		assert.False(t, isDamaged(fmt.Errorf("open: %w", code.ToError())), "%s", code)
+	}
+	assert.False(t, isDamaged(context.Canceled))
+}
+
+type indexSpy struct {
+	IndexStorage
+	beforeUnindex func()
+	unindexCalls  int
+}
+
+func (i *indexSpy) Unindex(ctx context.Context, spaceId string) (err error) {
+	i.unindexCalls++
+	if i.beforeUnindex != nil {
+		i.beforeUnindex()
+	}
+	return i.IndexStorage.Unindex(ctx, spaceId)
+}
+
 func TestStorageService_IndexSpace(t *testing.T) {
 	newSpace := func(t *testing.T, ss *storageService) (spaceId, hash string) {
 		store, err := ss.CreateSpaceStorage(ctx, NewStorageCreatePayload(t))
@@ -473,6 +762,7 @@ func TestStorageService_IndexSpace(t *testing.T) {
 		spaceId, hash := newSpace(t, ss)
 		var gotId, gotHash string
 		ss.OnWriteHash(func(_ context.Context, id, h string) { gotId, gotHash = id, h })
+		ss.OnSpaceChange(func(string) { assert.Fail(t, "indexing is no change") })
 
 		require.NoError(t, ss.IndexSpace(ctx, spaceId, true))
 
@@ -510,12 +800,28 @@ func TestStorageService_IndexSpace(t *testing.T) {
 	})
 }
 
+func TestStorageService_OnSpaceChange(t *testing.T) {
+	ss := newStorageService(t)
+	defer ss.Close(ctx)
+	var calls []string
+	ss.OnWriteHash(func(_ context.Context, id, hash string) { calls = append(calls, "hash "+id+" "+hash) })
+	ss.OnSpaceChange(func(id string) { calls = append(calls, "change "+id) })
+
+	store, err := ss.CreateSpaceStorage(ctx, NewStorageCreatePayload(t))
+	require.NoError(t, err)
+	defer store.Close(ctx)
+	require.NoError(t, store.StateStorage().SetHash(ctx, "aa"))
+	// it handles all updates before it returns
+	require.NoError(t, ss.updater.Close())
+	assert.Equal(t, []string{"hash " + store.Id() + " aa", "change " + store.Id()}, calls)
+}
+
 func TestStorageService_AnyStoreSynchronous(t *testing.T) {
 	for _, tc := range []struct {
 		setting string
 		want    int
 	}{
-		{setting: "", want: 0}, // unset: off, as before the setting existed
+		{setting: "", want: 1}, // unset: normal, which a power loss doesn't corrupt
 		{setting: "off", want: 0},
 		{setting: "normal", want: 1},
 		{setting: "full", want: 2},
@@ -744,6 +1050,16 @@ func TestStorageService_DeleteSpaceStorage_Exclusive(t *testing.T) {
 		status, err := ss.indexStorage.SpaceStatus(ctx, spaceId)
 		require.NoError(t, err)
 		require.Equal(t, SpaceStatusArchived, status)
+	})
+	run("moved replaces a missing status", func(t *testing.T, ss *storageService) {
+		require.NoError(t, ss.indexStorage.UpdateHash(ctx, SpaceUpdate{SpaceId: spaceId, NewHash: "hash"}))
+		require.NoError(t, ss.indexStorage.Unindex(ctx, spaceId))
+		_, err := ss.DeleteSpaceStorage(ctx, spaceId, SpaceStatusMoved)
+		require.NoError(t, err)
+		// as Ok it would be fetched again
+		status, err := ss.indexStorage.SpaceStatus(ctx, spaceId)
+		require.NoError(t, err)
+		require.Equal(t, SpaceStatusMoved, status)
 	})
 	run("a load that fails is waited out", func(t *testing.T, ss *storageService) {
 		deleted := make(chan error, 1)

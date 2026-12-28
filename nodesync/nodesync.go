@@ -3,6 +3,7 @@ package nodesync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -214,7 +215,9 @@ func (n *nodeSync) syncPeer(ctx context.Context, peerId string, partId int) (err
 }
 
 func (n *nodeSync) coldSync(ctx context.Context, spaceId, peerId string) (err error) {
-	if err = n.coldsync.Sync(ctx, spaceId, peerId); err != nil {
+	// a store that nodehead doesn't know is there but not indexed yet, e.g.
+	// because the first read after an earlier sync failed
+	if err = n.coldsync.Sync(ctx, spaceId, peerId); err != nil && !errors.Is(err, coldsync.ErrSpaceExistsLocally) {
 		return
 	}
 	return n.nodehead.ReloadHeadFromStore(ctx, spaceId)

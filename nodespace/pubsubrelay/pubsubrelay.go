@@ -26,6 +26,7 @@ import (
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/util/crypto"
 	"go.uber.org/zap"
+	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync-node/nodespace"
 )
@@ -135,9 +136,19 @@ func (r *relay) OtherResponsiblePeers(ctx context.Context, spaceId string) ([]pe
 			log.InfoCtx(ctx, "can't dial responsible node", zap.String("peerId", peerId), zap.Error(err))
 			continue
 		}
-		peers = append(peers, p)
+		peers = append(peers, relayPeer{Peer: p})
 	}
 	return peers, nil
+}
+
+// relayPeer releases the sub connection of a relay stream when the stream ends, which the
+// engine doesn't do. A relay stream lives only as long as the client stream it was opened for.
+type relayPeer struct {
+	peer.Peer
+}
+
+func (p relayPeer) AcquireDrpcConn(ctx context.Context) (drpc.Conn, error) {
+	return nodespace.AcquireStreamConn(ctx, p.Peer)
 }
 
 //

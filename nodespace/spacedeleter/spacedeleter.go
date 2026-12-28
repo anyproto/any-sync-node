@@ -141,7 +141,14 @@ func (s *spaceDeleter) processDeletionRecord(ctx context.Context, rec *coordinat
 			// a loaded space would go on syncing without its db
 			s.spaceService.EvictSpace(rec.SpaceId)
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		if qErr := s.storageProvider.DeleteQuarantined(rec.SpaceId); qErr != nil {
+			// must not hold up the deletion of other spaces
+			log.Error("can't delete quarantined stores", zap.Error(qErr))
+		}
+		return nil
 	}
 	finishRemove := func() error {
 		// remove a leftover archive object if any (restore keeps objects)

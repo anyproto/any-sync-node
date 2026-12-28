@@ -236,7 +236,8 @@ func (r *resharder) drainCycle() {
 }
 
 // reconcileUnindexed indexes local space directories that have no index entry
-// (legacy leftovers), so they become visible to draining and anti-entropy.
+// (legacy leftovers) or no status in it (e.g. a damaged db that couldn't be moved
+// to the quarantine), so they become visible to draining and anti-entropy.
 func (r *resharder) reconcileUnindexed() {
 	ids, err := r.storage.AllSpaceIds()
 	if err != nil {
@@ -248,11 +249,16 @@ func (r *resharder) reconcileUnindexed() {
 		if r.runCtx.Err() != nil {
 			return
 		}
-		if _, err = index.SpaceStatusEntry(r.runCtx, id); err == nil {
+		entry, eErr := index.SpaceStatusEntry(r.runCtx, id)
+		if eErr == nil && !entry.Unindexed {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(r.runCtx, time.Minute)
 		if iErr := r.storage.IndexSpace(ctx, id, true); iErr != nil {
+			if eErr == nil {
+				// a dir without an entry may be no space at all
+				r.stat.errors.Add(1)
+			}
 			log.Warn("drain cycle: can't index unindexed space dir", zap.String("spaceId", id), zap.Error(iErr))
 		} else {
 			log.Info("drain cycle: indexed a space dir without an index entry", zap.String("spaceId", id))
@@ -314,6 +320,13 @@ func (r *resharder) drainSpace(spaceId string) (ok bool, err error) {
 	eager := false
 	if status == nodestorage.SpaceStatusOk {
 		if !r.storage.SpaceExists(spaceId) {
+			// a damaged db can go to the quarantine at any time, and the archiver
+			// then sets Error. That is no hand-off: with Moved the sweeper would
+			// remove the archive object
+			cur, cErr := index.SpaceStatusEntry(ctx, spaceId)
+			if cErr != nil || cur.Unindexed || cur.Status != nodestorage.SpaceStatusOk {
+				return cErr == nil, cErr
+			}
 			// index entry without local data: nothing to hand off
 			return index.ReplaceStatus(ctx, spaceId, nodestorage.SpaceStatusMoved, nodestorage.SpaceStatusOk)
 		}

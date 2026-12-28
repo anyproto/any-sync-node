@@ -133,9 +133,15 @@ emergencies only, it can produce partitions with no live source.
 3. Watch the removed node: `node_resharder_state` → 1 (idle),
    `node_resharder_draining` → 0 and
    `node_resharder_moved` settles. Spot-check with the debug API if desired:
-   all its spaces end in status `Moved` and its bucket prefix empties.
-4. Shut the node down and decommission it. Leftover objects in its prefix
-   (if any) are collected by the daily archive sweep after the age guard.
+   all its spaces end in status `Moved` and its bucket prefix empties, except
+   for spaces whose db is in the quarantine: they have no status, which
+   `spacechecker` shows as `ok`, and the sweeper keeps their archive object if
+   there is one.
+4. Check `<storage-root>/.quarantine` for dbs that no current owner has: a
+   damaged db is moved there instead of being handed off, and it goes with the
+   node. If `node_resharder_errors` still grows, look for `can't index unindexed
+   space dir` in the log: such a db isn't handed off either. Then shut the node down and decommission it. Leftover objects in its
+   prefix (if any) are collected by the daily archive sweep after the age guard.
 
 ## Replacing a node
 
@@ -158,9 +164,12 @@ How a broken copy behaves during a reshard, by kind:
   swept, and an owner holding an `Error` entry answers adopt requests with
   *diverged* — it neither adopts a snapshot over the possibly-valuable local
   data nor counts as a durable ACK for anyone's deletion.
-- **Corrupted db with status `Ok`**: the drain's snapshot fails to open it —
-  the space parks and retries every cycle; `node_resharder_errors` grows and
-  the failure is logged with the space id. Nothing is deleted.
+- **Corrupted db with status `Ok`**: if the drain can't open it, the db goes to
+  the quarantine (see below) and the space counts as missing on this node. There
+  is nothing left to hand off; the current owners get the space from the healthy
+  replicas. If the damage shows only in later reads, the space parks and retries
+  every cycle; `node_resharder_errors` grows and the failure is logged with the
+  space id.
 - **Status `Ok` with no local data at all**: nothing to hand off — the entry
   is marked `Moved`; the current owners get the space from the healthy
   replicas via the normal handoff/anti-entropy.
@@ -184,6 +193,23 @@ responsible for:
    shared bucket or not. The pulled copy is validated before the status
    clears; on failure the space stays `Error` and is retried next cycle.
 
+**Damaged dbs with status `Ok`.** When the node opens a space db that SQLite
+reports as corrupted, or that has no collections, it moves the db to the same
+`.quarantine` directory, drops it from the index and logs `damaged space store
+quarantined`. The space then counts as missing: the next node sync (`syncOnStart`,
+`periodicSyncHours`) pulls it from another owner, unless a client or an owner
+that has the space loaded pushes it before that. Without another owner only a
+client can bring it back. The debug RPC `ForceNodeSync` starts a node sync at
+once. If the archiver was the one to open the db, the space gets the status
+`Error` and the repairer pulls it; a client can't push it then. Any other error,
+such as a cancelled request, leaves the db alone, and so does damage that shows
+only after the db is open. A copy that the node has just pulled is different: if
+its first open fails for any reason, it is removed, and the next owner is tried.
+
+The metrics below don't count the dbs quarantined this way, so alert on the log
+line. With the error `store has no collections` it is usually harmless: a client
+disconnected while it was creating the space, and the db never held any data.
+
 Metrics: `node_repairer_errored` (responsible Error spaces left after the
 last cycle — the alerting signal), `repaired`, `repaired_in_place`,
 `quarantined`.
@@ -193,8 +219,10 @@ Operator involvement is only needed for what the repairer refuses to touch:
 healthy owners already serve them; inspect with `spacechecker`, then clear
 or delete), persistent `node_repairer_errored > 0` (all replicas
 unreachable/broken — investigate the peers), and the `.quarantine` dir,
-which is never cleaned automatically: delete old entries after confirming
-the repaired spaces are healthy.
+which is cleaned only when a space is deleted for good, not after a hand-off:
+delete old entries after confirming the repaired spaces are healthy. Without
+another owner, the quarantined db can be the only copy of what other members
+wrote, even if a client has pushed the space again.
 
 ## Safety properties (what the machinery guarantees)
 

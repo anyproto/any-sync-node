@@ -3,6 +3,8 @@ package spacechecker
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient/mock_coordinatorclient"
@@ -78,14 +80,16 @@ func TestFix_Removed(t *testing.T) {
 	ctx := context.Background()
 	deleteErr := errors.New("no status")
 	for _, tt := range []struct {
-		name   string
-		closed bool
-		err    error
+		name          string
+		storageExists bool
+		closed        bool
+		err           error
 	}{
-		{"deleted", true, nil},
+		{"deleted", true, true, nil},
+		{"only quarantined", false, true, nil},
 		// the space would be used without its db
-		{"failed after the db was closed", true, deleteErr},
-		{"failed before anything was touched", false, deleteErr},
+		{"failed after the db was closed", true, true, deleteErr},
+		{"failed before anything was touched", true, false, deleteErr},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -97,7 +101,11 @@ func TestFix_Removed(t *testing.T) {
 			s := &spaceChecker{storageService: storage, spaceService: spaces, coordClient: coord, nodeConf: conf}
 
 			storage.EXPECT().IndexStorage().Return(index).AnyTimes()
-			storage.EXPECT().StoreDir(spaceId).Return(t.TempDir()).AnyTimes()
+			storeDir := filepath.Join(t.TempDir(), spaceId)
+			if tt.storageExists {
+				require.NoError(t, os.Mkdir(storeDir, 0o755))
+			}
+			storage.EXPECT().StoreDir(spaceId).Return(storeDir)
 			index.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusOk}, nil)
 			conf.EXPECT().IsResponsible(spaceId).Return(true)
 			coord.EXPECT().StatusCheck(gomock.Any(), spaceId).Return(&coordinatorproto.SpaceStatusPayload{
@@ -106,6 +114,9 @@ func TestFix_Removed(t *testing.T) {
 			storage.EXPECT().DeleteSpaceStorage(gomock.Any(), spaceId, nodestorage.SpaceStatusRemove).Return(tt.closed, tt.err)
 			if tt.closed {
 				spaces.EXPECT().EvictSpace(spaceId)
+			}
+			if tt.err == nil {
+				storage.EXPECT().DeleteQuarantined(spaceId).Return(nil)
 			}
 			res, err := s.Fix(ctx, spaceId)
 			require.ErrorIs(t, err, tt.err)

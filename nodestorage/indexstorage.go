@@ -19,8 +19,12 @@ import (
 type SpaceStatus int
 
 type SpaceStatusEntry struct {
-	SpaceId                 string
-	Status                  SpaceStatus
+	SpaceId string
+	Status  SpaceStatus
+	// Unindexed: the entry has no status, which reads as Ok, for example after
+	// Unindex. NewHash is empty then, because the last hash says nothing about a
+	// store that is there now.
+	Unindexed               bool
 	Error                   string
 	NewHash                 string
 	LastAccess              time.Time
@@ -70,10 +74,12 @@ type IndexStorage interface {
 	// ReplaceStatus sets the status to, if the current one is among from. Otherwise
 	// it changes nothing and returns false.
 	ReplaceStatus(ctx context.Context, spaceId string, to SpaceStatus, from ...SpaceStatus) (ok bool, err error)
+	SwapSpaceStatus(ctx context.Context, spaceId string, from, to SpaceStatus) (err error)
 	SpaceStatus(ctx context.Context, spaceId string) (status SpaceStatus, err error)
 	SpaceStatusEntry(ctx context.Context, spaceId string) (entry SpaceStatusEntry, err error)
 	MarkArchived(ctx context.Context, spaceId string, compressedSize, uncompressedSize int64) (err error)
 	DeleteSpaceEntry(ctx context.Context, spaceId string) (err error)
+	Unindex(ctx context.Context, spaceId string) (err error)
 	MarkArchivedRemote(ctx context.Context, spaceId, hash string, compressedSize, uncompressedSize int64) (err error)
 	MarkError(ctx context.Context, spaceId string, errString string) (err error)
 	DeletionLogId(ctx context.Context) (id string, err error)
@@ -198,11 +204,15 @@ func (d *indexStorage) SpaceStatusEntry(ctx context.Context, spaceId string) (en
 	entry = SpaceStatusEntry{
 		SpaceId:                 spaceId,
 		Status:                  SpaceStatus(v.GetInt(statusKey)),
+		Unindexed:               v.Get(statusKey) == nil,
 		Error:                   v.GetString(errorKey),
 		NewHash:                 v.GetString(newHashKey),
 		LastAccess:              time.Unix(int64(v.GetInt(lastAccessKey)), 0),
 		ArchiveSizeCompressed:   int64(v.GetInt(archiveSizeCompressedKey)),
 		ArchiveSizeUncompressed: int64(v.GetInt(archiveSizeUncompressedKey)),
+	}
+	if entry.Unindexed {
+		entry.NewHash = ""
 	}
 	return entry, nil
 }
@@ -255,15 +265,68 @@ func (d *indexStorage) ReplaceStatus(ctx context.Context, spaceId string, to Spa
 	return res.Modified > 0, err
 }
 
+// SwapSpaceStatus sets the status to to if it still is from, and fails for any
+// other status, for example when the space is being deleted. A space without a
+// status counts as Ok.
+func (d *indexStorage) SwapSpaceStatus(ctx context.Context, spaceId string, from, to SpaceStatus) (err error) {
+	_, err = d.spaceColl.UpsertId(ctx, spaceId, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.Value, modified bool, err error) {
+		if status := SpaceStatus(v.GetInt(statusKey)); status != from {
+			return v, false, fmt.Errorf("space status is %d", status)
+		}
+		v.Set(statusKey, a.NewNumberInt(int(to)))
+		v.Set(lastAccessKey, a.NewNumberInt(int(time.Now().Unix())))
+		return v, true, nil
+	}))
+	return err
+}
+
 // DeleteSpaceEntry removes the index entry entirely (unlike the deletion flow
 // it leaves no tombstone). Used to garbage-collect entries of spaces that
 // never durably existed anywhere, e.g. leftovers of an uncommitted space push.
+// It fails for any status but Ok, for example when the space is being deleted.
 func (d *indexStorage) DeleteSpaceEntry(ctx context.Context, spaceId string) (err error) {
-	err = d.spaceColl.DeleteId(ctx, spaceId)
+	tx, err := d.db.WriteTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+	ctx = tx.Context()
+
+	status, err := d.SpaceStatus(ctx, spaceId)
+	if err != nil {
+		return err
+	}
+	if status != SpaceStatusOk {
+		return fmt.Errorf("space status is %d", status)
+	}
+	if err = d.spaceColl.DeleteId(ctx, spaceId); err != nil {
+		if errors.Is(err, anystore.ErrDocNotFound) {
+			return nil
+		}
+		return err
+	}
+	d.lastAccessCache.Delete(spaceId)
+	return tx.Commit()
+}
+
+// Unindex makes a space count as unknown, because its store is lost: ReadHashes
+// skips an entry without a status, until UpdateHash or SetSpaceStatus sets one.
+// The entry stays: it keeps the space's archive object from the sweeper, and its
+// hash tells the repairer that the space did exist. It fails for any status but
+// Ok, for example when the space is being deleted.
+func (d *indexStorage) Unindex(ctx context.Context, spaceId string) (err error) {
+	_, err = d.spaceColl.UpdateId(ctx, spaceId, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.Value, modified bool, err error) {
+		if status := SpaceStatus(v.GetInt(statusKey)); status != SpaceStatusOk {
+			return v, false, fmt.Errorf("space status is %d", status)
+		}
+		v.Del(statusKey)
+		return v, true, nil
+	}))
 	if errors.Is(err, anystore.ErrDocNotFound) {
 		return nil
 	}
-	d.lastAccessCache.Delete(spaceId)
 	return err
 }
 

@@ -563,3 +563,48 @@ func TestRelayPublishGate(t *testing.T) {
 	assert.Equal(t, "from-node2", got.payload)
 	assert.Equal(t, callsBeforeRelay, node1.auth.calls.Load())
 }
+
+func TestRelayStreamReleasesConn(t *testing.T) {
+	const spaceId = "space1"
+	ctx := context.Background()
+
+	networkKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	exec := list.NewAclExecutor(spaceId)
+	require.NoError(t, exec.Execute("owner.init::owner"))
+	require.NoError(t, exec.Execute("owner.add::sub,rw,m1"))
+	pubAcc := exec.ActualAccounts()["owner"].Keys
+	aclList := exec.ActualAccounts()["owner"].Acl
+
+	node1 := newRelayNodeFx(t, spaceId, aclList, networkKey)
+	node2 := newRelayNodeFx(t, spaceId, aclList, networkKey)
+	startRelayMesh(t, spaceId, node1, node2)
+	toNode2, err := node1.pool.Get(ctx, node2.acc.PeerId)
+	require.NoError(t, err)
+	taken := func() int { return toNode2.(peer.StatProvider).ProvideStat().SubConnections }
+
+	sub := newPubsubClientFx(t, exec.ActualAccounts()["sub"].Keys)
+	node2.connectClient(t, sub, nil)
+	_, err = sub.svc.Subscribe(spaceId, "chat/>", sub.handler())
+	require.NoError(t, err)
+
+	// the relay stream ends with the publisher it was opened for
+	for _, payload := range []string{"pub1", "pub2", "pub3"} {
+		pub := newPubsubClientFx(t, pubAcc)
+		node1.connectClient(t, pub, node1.issueSyncReceipt(t, pubAcc.SignKey.GetPublic(), spaceId))
+		// repeated, because a message can meet the relay stream of the previous publisher
+		require.Eventually(t, func() bool {
+			_ = pub.svc.Publish(ctx, spaceId, "chat/hello", []byte(payload))
+			select {
+			case msg := <-sub.received:
+				return msg.payload == payload
+			case <-time.After(50 * time.Millisecond):
+				return false
+			}
+		}, 5*time.Second, 15*time.Millisecond)
+		assert.Equal(t, 1, taken(), "sub connection of the open relay stream")
+
+		require.NoError(t, pub.peers.peers[0].Close())
+		require.Eventually(t, func() bool { return taken() == 0 }, 5*time.Second, 5*time.Millisecond, "sub connection taken by an ended relay stream")
+	}
+}

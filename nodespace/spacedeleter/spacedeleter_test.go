@@ -3,6 +3,7 @@ package spacedeleter
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -89,6 +90,45 @@ func TestSpaceDeleter_Run_Remove_Ok(t *testing.T) {
 	status, err := fx.storage.IndexStorage().SpaceStatus(ctx, payload.SpaceHeaderWithId.Id)
 	require.NoError(t, err)
 	require.Equal(t, nodestorage.SpaceStatusRemove, status)
+}
+
+func TestSpaceDeleter_Run_Quarantined(t *testing.T) {
+	fx := newSpaceDeleterFixture(t)
+	defer fx.stop(t)
+	fx.nodeConf.EXPECT().IsResponsible(gomock.Any()).Return(true).AnyTimes()
+	quarantine := func(spaceId string) (path string) {
+		require.NoError(t, os.MkdirAll(fx.storage.StoreDir(spaceId), 0o755))
+		path, err := fx.storage.QuarantineSpace(ctx, spaceId)
+		require.NoError(t, err)
+		return path
+	}
+	deleted, cancelled, pending := quarantine("space3"), quarantine("space1"), quarantine("space2")
+
+	fx.spaceService.EXPECT().EvictSpace("space3")
+	fx.coordClient.EXPECT().DeletionLog(gomock.Any(), "", logLimit).Return(mockDeletionLog("space3"), nil).AnyTimes()
+	close(fx.waiterChan)
+	<-fx.deleter.testChan
+
+	assert.NoDirExists(t, deleted)
+	assert.DirExists(t, cancelled)
+	assert.DirExists(t, pending)
+}
+
+func TestSpaceDeleter_Run_QuarantineUnreadable(t *testing.T) {
+	fx := newSpaceDeleterFixture(t)
+	defer fx.stop(t)
+	fx.nodeConf.EXPECT().IsResponsible(gomock.Any()).Return(true).AnyTimes()
+	require.NoError(t, os.WriteFile(fx.storage.StoreDir(".quarantine"), nil, 0o644))
+
+	fx.spaceService.EXPECT().EvictSpace("space3")
+	lg := mockDeletionLog("space3")
+	fx.coordClient.EXPECT().DeletionLog(gomock.Any(), "", logLimit).Return(lg, nil).AnyTimes()
+	close(fx.waiterChan)
+	<-fx.deleter.testChan
+
+	id, err := fx.storage.IndexStorage().DeletionLogId(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, lg[2].Id, id)
 }
 
 func TestSpaceDeleter_Run_Ok_NotResponsible(t *testing.T) {

@@ -74,6 +74,20 @@ func (mr *MockNodeStorageMockRecorder) CreateSpaceStorage(ctx, payload any) *gom
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateSpaceStorage", reflect.TypeOf((*MockNodeStorage)(nil).CreateSpaceStorage), ctx, payload)
 }
 
+// DeleteQuarantined mocks base method.
+func (m *MockNodeStorage) DeleteQuarantined(spaceId string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteQuarantined", spaceId)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteQuarantined indicates an expected call of DeleteQuarantined.
+func (mr *MockNodeStorageMockRecorder) DeleteQuarantined(spaceId any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteQuarantined", reflect.TypeOf((*MockNodeStorage)(nil).DeleteQuarantined), spaceId)
+}
+
 // DeleteSpaceStorage mocks base method.
 func (m *MockNodeStorage) DeleteSpaceStorage(ctx context.Context, spaceId string, status nodestorage.SpaceStatus) (bool, error) {
 	m.ctrl.T.Helper()
@@ -212,6 +226,18 @@ func (m *MockNodeStorage) OnDeleteStorage(onDelete func(context.Context, string)
 func (mr *MockNodeStorageMockRecorder) OnDeleteStorage(onDelete any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "OnDeleteStorage", reflect.TypeOf((*MockNodeStorage)(nil).OnDeleteStorage), onDelete)
+}
+
+// OnSpaceChange mocks base method.
+func (m *MockNodeStorage) OnSpaceChange(onChange func(string)) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "OnSpaceChange", onChange)
+}
+
+// OnSpaceChange indicates an expected call of OnSpaceChange.
+func (mr *MockNodeStorageMockRecorder) OnSpaceChange(onChange any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "OnSpaceChange", reflect.TypeOf((*MockNodeStorage)(nil).OnSpaceChange), onChange)
 }
 
 // OnWriteHash mocks base method.
@@ -555,6 +581,34 @@ func (m *MockIndexStorage) SpaceStatusEntry(ctx context.Context, spaceId string)
 func (mr *MockIndexStorageMockRecorder) SpaceStatusEntry(ctx, spaceId any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SpaceStatusEntry", reflect.TypeOf((*MockIndexStorage)(nil).SpaceStatusEntry), ctx, spaceId)
+}
+
+// SwapSpaceStatus mocks base method.
+func (m *MockIndexStorage) SwapSpaceStatus(ctx context.Context, spaceId string, from, to nodestorage.SpaceStatus) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SwapSpaceStatus", ctx, spaceId, from, to)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SwapSpaceStatus indicates an expected call of SwapSpaceStatus.
+func (mr *MockIndexStorageMockRecorder) SwapSpaceStatus(ctx, spaceId, from, to any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SwapSpaceStatus", reflect.TypeOf((*MockIndexStorage)(nil).SwapSpaceStatus), ctx, spaceId, from, to)
+}
+
+// Unindex mocks base method.
+func (m *MockIndexStorage) Unindex(ctx context.Context, spaceId string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Unindex", ctx, spaceId)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Unindex indicates an expected call of Unindex.
+func (mr *MockIndexStorageMockRecorder) Unindex(ctx, spaceId any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Unindex", reflect.TypeOf((*MockIndexStorage)(nil).Unindex), ctx, spaceId)
 }
 
 // UpdateHash mocks base method.

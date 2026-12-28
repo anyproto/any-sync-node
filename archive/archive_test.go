@@ -1,6 +1,8 @@
 package archive
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -80,6 +82,25 @@ func TestArchive_Archive(t *testing.T) {
 	coll, err := db.GetCollectionNames(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"test"}, coll)
+}
+
+func TestArchive_Restore_notOnDisk(t *testing.T) {
+	fx := newFixture(t)
+	const spaceId = "space.id"
+	spaceDir := t.TempDir()
+	fx.storage.EXPECT().StoreDir(spaceId).Return(spaceDir).AnyTimes()
+	fx.archiveStore.EXPECT().Get(ctx, spaceId).DoAndReturn(func(context.Context, string) (io.ReadCloser, error) {
+		var object bytes.Buffer
+		gw := gzip.NewWriter(&object)
+		_, err := gw.Write([]byte("store"))
+		return io.NopCloser(&object), errors.Join(err, gw.Close())
+	})
+	// the null device takes every write, but can't be synced
+	require.NoError(t, os.Symlink(os.DevNull, filepath.Join(spaceDir, "store.db")))
+
+	// the space stays archived: the mock expects no SetSpaceStatus
+	require.ErrorContains(t, fx.Restore(ctx, spaceId), "sync "+filepath.Join(spaceDir, "store.db"))
+	require.NoDirExists(t, spaceDir)
 }
 
 type fixture struct {
@@ -213,5 +234,30 @@ func TestArchive_QueueRestore(t *testing.T) {
 	case <-restored:
 	case <-time.After(time.Second * 5):
 		t.Fatal("eager restore was not triggered")
+	}
+}
+
+func TestArchive_sweepDecision(t *testing.T) {
+	const spaceId = "space.id"
+	for name, tt := range map[string]struct {
+		entry        nodestorage.SpaceStatusEntry
+		exists, want bool
+	}{
+		"live":              {exists: true, want: true},
+		"no db":             {},
+		"db is not indexed": {entry: nodestorage.SpaceStatusEntry{Unindexed: true}, exists: true},
+		"archived":          {entry: nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusArchived}, exists: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			storage := mock_nodestorage.NewMockNodeStorage(ctrl)
+			index := mock_nodestorage.NewMockIndexStorage(ctrl)
+			index.EXPECT().SpaceStatusEntry(ctx, spaceId).Return(tt.entry, nil)
+			storage.EXPECT().SpaceExists(spaceId).Return(tt.exists).AnyTimes()
+
+			remove, err := (&archive{storageProvider: storage}).sweepDecision(ctx, index, spaceId, 0)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, remove)
+		})
 	}
 }
