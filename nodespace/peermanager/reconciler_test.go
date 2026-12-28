@@ -397,6 +397,47 @@ func TestReconciler_LookupHangs(t *testing.T) {
 	})
 }
 
+func TestReconciler_PauseAfterFailedDial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fx := newReconcilerFixture(t)
+		fx.setHeads("aa", "aa")
+		var started, failed []time.Time
+		fx.onLookup = func(ctx context.Context) error {
+			started = append(started, time.Now())
+			<-ctx.Done()
+			failed = append(failed, time.Now())
+			return ctx.Err()
+		}
+		fx.spaceChanged(testSpace)
+		fx.sleep(20 * time.Minute)
+		require.Greater(t, len(started), 3)
+		for i := range len(started) - 1 {
+			assert.GreaterOrEqual(t, started[i+1].Sub(failed[i]), redialDelay)
+		}
+	})
+}
+
+func TestReconciler_CloseEndsDial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fx := newReconcilerFixture(t)
+		fx.setHeads("aa", "aa")
+		dialing := false
+		fx.onLookup = func(ctx context.Context) error {
+			dialing = true
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		fx.spaceChanged(testSpace)
+		fx.sleep(compareDelay + checkPeriod)
+		require.True(t, dialing)
+		// a look through the marks would remove this one
+		fx.removed = true
+		require.NoError(t, fx.close(ctx))
+		assert.Len(t, fx.peers[testPeer].marks, 1, "the marks were looked through during the shutdown")
+		assert.Zero(t, fx.stat.dialErrors.Load(), "the peer isn't to blame")
+	})
+}
+
 func TestReconciler_Metrics(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fx := newReconcilerFixture(t)

@@ -35,7 +35,8 @@ const (
 	// retryDelay is the time to the next comparison of copies that differ, it doubles up to maxRetryDelay
 	retryDelay    = 30 * time.Second
 	maxRetryDelay = 2 * time.Hour
-	// redialDelay must be longer than the idle time after which the pool forgets a peer it refused, and than dialTimeout
+	// redialDelay is the time from a failed dial to the next one.
+	// It must be longer than the idle time after which the pool forgets a peer it refused, and than dialTimeout.
 	redialDelay = 2 * time.Minute
 	dialTimeout = time.Minute
 	// checkPeriod is how often due marks are looked for
@@ -223,15 +224,23 @@ func (r *reconciler) work(ctx context.Context, peerId string, marks *peerMarks) 
 		marks.workers--
 	}()
 	p, err := r.dial(ctx, peerId)
+	if ctx.Err() != nil {
+		// the node shuts down, which says nothing about the peer
+		return
+	}
+	var dialAfter time.Time
+	if err != nil {
+		dialAfter = time.Now().Add(redialDelay)
+	}
+	r.mu.Lock()
+	marks.dialAfter = dialAfter
+	r.mu.Unlock()
 	if err != nil {
 		r.stat.dialErrors.Add(1)
 		reconcilerLog.InfoCtx(ctx, "can't compare spaces: no connection to peer", zap.String("peerId", peerId), zap.Error(err))
 		r.prune(peerId, marks)
 		return
 	}
-	r.mu.Lock()
-	marks.dialAfter = time.Time{}
-	r.mu.Unlock()
 	for ctx.Err() == nil && !p.IsClosed() {
 		spaceId, m, ok := r.take(marks)
 		if !ok {
