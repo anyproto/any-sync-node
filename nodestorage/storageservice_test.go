@@ -818,6 +818,7 @@ func TestStorageService_emptyStore(t *testing.T) {
 			require.NoError(t, conn.Close())
 			require.NoError(t, ss.IndexStorage().UpdateHash(ctx, SpaceUpdate{SpaceId: spaceId, NewHash: "hash"}))
 
+			require.NoError(t, ss.dropEmptyStores(ctx))
 			_, err = ss.WaitSpaceStorage(ctx, spaceId)
 			require.ErrorIs(t, err, anystore.ErrIncompatibleVersion)
 			assert.True(t, ss.SpaceExists(spaceId))
@@ -872,6 +873,253 @@ func TestStorageService_emptyStore(t *testing.T) {
 		defer ss.Close(ctx)
 		assert.False(t, ss.SpaceExists(spaceId))
 	})
+}
+
+// any-store waits without a limit for a db that another process writes to, so no
+// start may open an empty store that it can't move away
+func TestStorageService_Run_emptyStoreNotMoved(t *testing.T) {
+	const id = "writer"
+	dir := t.TempDir()
+	ss := newStorageServiceWithDir(t, dir)
+	replaceWithNewDb(t, ss, id)
+	require.NoError(t, ss.IndexStorage().UpdateHash(ctx, SpaceUpdate{SpaceId: id, NewHash: "hash"}))
+	require.NoError(t, ss.Close(ctx))
+	quarantine := filepath.Join(ss.rootPath, quarantineDirName)
+	require.NoError(t, os.WriteFile(quarantine, nil, 0o644))
+	conn, err := sqlite.OpenConn(ss.dbPath(id))
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, sqlitex.ExecuteTransient(conn, "BEGIN IMMEDIATE", nil))
+
+	restart := func() {
+		started := make(chan struct{})
+		go func() {
+			defer close(started)
+			ss, err = startStorageService(t, dir, "")
+		}()
+		select {
+		case <-started:
+		case <-time.After(20 * time.Second):
+			t.Fatal("the start hangs")
+		}
+		require.NoError(t, err)
+	}
+	for range 2 {
+		restart()
+		assert.Equal(t, []string{"hash"}, indexedHashes(t, ss, id))
+		assert.True(t, ss.SpaceExists(id))
+		require.NoError(t, ss.Close(ctx))
+	}
+	require.NoError(t, os.Remove(quarantine))
+	restart()
+	defer ss.Close(ctx)
+	assert.Empty(t, indexedHashes(t, ss, id))
+	assert.False(t, ss.SpaceExists(id))
+}
+
+func TestStorageService_dropIfEmpty(t *testing.T) {
+	ss := newStorageService(t)
+	defer ss.Close(ctx)
+	t.Run("not a database", func(t *testing.T) {
+		const id = "broken"
+		require.NoError(t, os.MkdirAll(ss.StoreDir(id), 0o755))
+		require.NoError(t, os.WriteFile(ss.dbPath(id), []byte("this is not a sqlite database"), 0o644))
+		dropped, err := ss.dropIfEmpty(ctx, id)
+		assert.Error(t, err)
+		assert.False(t, dropped)
+		assert.True(t, ss.SpaceExists(id))
+	})
+	t.Run("locked by another process", func(t *testing.T) {
+		const id = "locked"
+		require.NoError(t, os.MkdirAll(ss.StoreDir(id), 0o755))
+		conn, err := sqlite.OpenConn(ss.dbPath(id))
+		require.NoError(t, err)
+		defer conn.Close()
+		require.NoError(t, sqlitex.ExecuteScript(conn, "PRAGMA locking_mode = EXCLUSIVE; CREATE TABLE data (id);", nil))
+		checked := make(chan error, 1)
+		go func() {
+			_, err := ss.dropIfEmpty(ctx, id)
+			checked <- err
+		}()
+		select {
+		case err = <-checked:
+			assert.Equal(t, sqlite.ResultBusy, sqlite.ErrCode(err).ToPrimary())
+		case <-time.After(20 * time.Second):
+			t.Fatal("the start would hang")
+		}
+	})
+	// readers of a db in WAL mode don't wait for a writer, but any-store writes when it opens one
+	t.Run("another process writes", func(t *testing.T) {
+		const id = "writer"
+		replaceWithNewDb(t, ss, id)
+		conn, err := sqlite.OpenConn(ss.dbPath(id))
+		require.NoError(t, err)
+		defer conn.Close()
+		require.NoError(t, sqlitex.ExecuteTransient(conn, "BEGIN IMMEDIATE", nil))
+		checked := make(chan error, 1)
+		go func() {
+			_, err := ss.dropIfEmpty(ctx, id)
+			checked <- err
+		}()
+		select {
+		case err = <-checked:
+			require.NoError(t, err)
+			assert.False(t, ss.SpaceExists(id))
+		case <-time.After(20 * time.Second):
+			t.Fatal("the start would hang")
+		}
+	})
+	// no open would find that the index has a wrong hash without the store
+	t.Run("the index can't be written: the store is put back", func(t *testing.T) {
+		const id = "noIndex"
+		replaceWithNewDb(t, ss, id)
+		require.NoError(t, ss.IndexStorage().UpdateHash(ctx, SpaceUpdate{SpaceId: id, NewHash: "hash"}))
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		dropped, err := ss.dropIfEmpty(cancelled, id)
+		require.Error(t, err)
+		assert.False(t, dropped)
+		assert.Equal(t, []string{"hash"}, indexedHashes(t, ss, id))
+		require.True(t, ss.SpaceExists(id))
+		dropped, err = ss.dropIfEmpty(ctx, id)
+		require.NoError(t, err)
+		assert.True(t, dropped)
+	})
+	t.Run("no directory, the index can't be written: not dropped", func(t *testing.T) {
+		const id = "noIndexNoDir"
+		require.NoError(t, ss.IndexStorage().UpdateHash(ctx, SpaceUpdate{SpaceId: id, NewHash: "hash"}))
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		dropped, err := ss.dropIfEmpty(cancelled, id)
+		require.Error(t, err)
+		assert.False(t, dropped)
+	})
+	t.Run("no store.db, the quarantine fails: the next start tries again", func(t *testing.T) {
+		const id = "notMoved"
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		quarantine := filepath.Join(ss.rootPath, ".quarantine")
+		require.NoError(t, os.WriteFile(quarantine, nil, 0o644))
+		require.NoError(t, os.MkdirAll(ss.StoreDir(id), 0o755))
+		require.NoError(t, ss.IndexStorage().UpdateHash(ctx, SpaceUpdate{SpaceId: id, NewHash: "hash"}))
+		dropped, err := ss.dropIfEmpty(ctx, id)
+		require.Error(t, err)
+		assert.False(t, dropped)
+		assert.Equal(t, []string{"hash"}, indexedHashes(t, ss, id))
+
+		require.NoError(t, os.Remove(quarantine))
+		dropped, err = ss.dropIfEmpty(ctx, id)
+		require.NoError(t, err)
+		assert.True(t, dropped)
+	})
+	// the drain would try to index a directory that stays in every cycle
+	t.Run("no store.db", func(t *testing.T) {
+		const id = "noFile"
+		require.NoError(t, os.MkdirAll(ss.StoreDir(id), 0o755))
+		require.NoError(t, ss.IndexStorage().UpdateHash(ctx, SpaceUpdate{SpaceId: id, NewHash: "hash"}))
+		dropped, err := ss.dropIfEmpty(ctx, id)
+		require.NoError(t, err)
+		assert.True(t, dropped)
+		assert.NoDirExists(t, ss.StoreDir(id))
+		assert.Empty(t, indexedHashes(t, ss, id))
+	})
+	t.Run("no directory", func(t *testing.T) {
+		const id = "noDir"
+		require.NoError(t, ss.IndexStorage().UpdateHash(ctx, SpaceUpdate{SpaceId: id, NewHash: "hash"}))
+		dropped, err := ss.dropIfEmpty(ctx, id)
+		require.NoError(t, err)
+		assert.True(t, dropped)
+		assert.Empty(t, indexedHashes(t, ss, id))
+	})
+}
+
+func TestStorageService_Run_dropEmptyStores(t *testing.T) {
+	dir := t.TempDir()
+	ss := newStorageServiceWithDir(t, dir)
+	newLostStore := func() (spaceId string, log []byte) {
+		spaceId = CreateIndexedStorage(t, ss, NewStorageCreatePayload(t), "hash")
+		return spaceId, CutPower(t, ss, spaceId)
+	}
+	now := time.Now()
+	setLastUse := func(spaceId string, ago time.Duration) {
+		update := SpaceUpdate{SpaceId: spaceId, NewHash: "hash", Updated: now.Add(-ago)}
+		require.NoError(t, ss.IndexStorage().UpdateHash(ctx, update))
+	}
+	// the node was down for a day
+	const down = 24 * time.Hour
+	lost, _ := newLostStore()
+	setLastUse(lost, down)
+	lostEarlier, _ := newLostStore()
+	setLastUse(lostEarlier, down+emptyStoreWindow-time.Minute)
+	// the log survived only up to any-store's own tables
+	const noSpace = "noSpace"
+	db, err := ss.createDb(ctx, noSpace)
+	require.NoError(t, err)
+	page, err := os.ReadFile(ss.dbPath(noSpace))
+	require.NoError(t, err)
+	require.Len(t, page, 4096)
+	log, err := os.ReadFile(ss.dbPath(noSpace) + "-wal")
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	require.NoError(t, os.WriteFile(ss.dbPath(noSpace), page, 0o644))
+	require.NoError(t, os.WriteFile(ss.dbPath(noSpace)+"-wal", log, 0o644))
+	setLastUse(noSpace, down)
+	noFile, _ := newLostStore()
+	require.NoError(t, os.Remove(ss.dbPath(noFile)))
+	setLastUse(noFile, down)
+	// with synchronous=off a power loss can undo the write of the first page only
+	large, _ := newLostStore()
+	require.NoError(t, os.Truncate(ss.dbPath(large), 1<<20))
+	setLastUse(large, down)
+	// too long before this power loss for the start to look at it
+	old, _ := newLostStore()
+	setLastUse(old, down+emptyStoreWindow+time.Minute)
+	logSurvived, log := newLostStore()
+	require.NoError(t, os.WriteFile(ss.dbPath(logSurvived)+"-wal", log, 0o644))
+	setLastUse(logSurvived, down)
+	page, err = os.ReadFile(ss.dbPath(logSurvived))
+	require.NoError(t, err)
+	// left by a crash during a restore
+	archived, _ := newLostStore()
+	setLastUse(archived, down)
+	require.NoError(t, ss.IndexStorage().MarkArchived(ctx, archived, 1, 1))
+	// indexing it at start makes it the last used space
+	notIndexed := CreateIndexedStorage(t, ss, NewStorageCreatePayload(t), "hash")
+	require.NoError(t, ss.IndexStorage().DeleteSpaceEntry(ctx, notIndexed))
+	require.NoError(t, ss.Close(ctx))
+
+	ss = newStorageServiceWithDir(t, dir)
+	defer ss.Close(ctx)
+	ids, err := ss.AllSpaceIds()
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{old, large, logSurvived, archived, notIndexed}, ids)
+	assert.Len(t, indexedHashes(t, ss, notIndexed), 1)
+	assert.Empty(t, indexedHashes(t, ss, noFile))
+	assert.Empty(t, indexedHashes(t, ss, lost))
+	assert.Empty(t, indexedHashes(t, ss, lostEarlier))
+	assert.Empty(t, indexedHashes(t, ss, noSpace))
+	assert.Zero(t, ss.cache.Len())
+
+	// a store with data keeps its files as they are
+	pageAfter, err := os.ReadFile(ss.dbPath(logSurvived))
+	require.NoError(t, err)
+	assert.Equal(t, page, pageAfter)
+	logAfter, err := os.ReadFile(ss.dbPath(logSurvived) + "-wal")
+	require.NoError(t, err)
+	assert.Equal(t, log, logAfter)
+	store, err := ss.WaitSpaceStorage(ctx, logSurvived)
+	require.NoError(t, err)
+	state, err := store.StateStorage().GetState(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "hash", state.NewHash)
+	require.NoError(t, store.Close(ctx))
+
+	// the first open finds the ones that the start missed
+	for _, id := range []string{old, large} {
+		_, err = ss.WaitSpaceStorage(ctx, id)
+		assert.Equal(t, spacestorage.ErrSpaceStorageMissing, err)
+		assert.Empty(t, indexedHashes(t, ss, id))
+	}
 }
 
 func TestStorageService_IndexSpace(t *testing.T) {

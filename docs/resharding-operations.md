@@ -200,15 +200,30 @@ quarantined`. The space then counts as missing: the next node sync (`syncOnStart
 `periodicSyncHours`) pulls it from another owner, unless a client or an owner
 that has the space loaded pushes it before that. Without another owner only a
 client can bring it back. The debug RPC `ForceNodeSync` starts a node sync at
-once. If the archiver was the one to open the db, the space gets the status
-`Error` and the repairer pulls it; a client can't push it then. Any other error,
-such as a cancelled request, leaves the db alone, and so does damage that shows
-only after the db is open. A copy that the node has just pulled is different: if
-its first open fails for any reason, it is removed, and the next owner is tried.
+once. If the archiver was the one to open the db and it did hold data, the space
+gets the status `Error` and the repairer pulls it; a client can't push it then.
+Any other error, such as a cancelled request, leaves the db alone, and so does
+damage that shows only after the db is open. A copy that the node has just pulled
+is different: if its first open fails for any reason, it is removed, and the next
+owner is tried. If a db with the status `Error` turns out to hold no data, the
+repairer doesn't pull the space: it clears the status, and the space counts as
+missing.
 
 The metrics below don't count the dbs quarantined this way, so alert on the log
-line. With the error `store has no collections` it is usually harmless: a client
-disconnected while it was creating the space, and the db never held any data.
+line. With the error `store has no collections` the db holds no data. Either a
+client disconnected while it was creating the space, or a power loss took the
+data: a new db keeps it in the WAL until the first checkpoint.
+
+**Dbs that lost their data in a power loss.** The index still has the hash of such
+a space, so node sync would see no difference. At start, before it serves
+requests, the node looks for these dbs and quarantines them as above. It checks
+only the spaces that were last used up to 15 minutes before the latest use in the
+index, at most 50,000 of them, and only dbs of up to 64 KB, not counting the WAL.
+It logs `looked for empty stores` with the counts. A db that this search misses is
+found when it is opened. The search also drops the index status of such a space
+whose `store.db` is gone. If its directory is gone too, only the `dropped` count
+shows it. The drain then doesn't mark the space `Moved`, and an archive object of
+it stays.
 
 Metrics: `node_repairer_errored` (responsible Error spaces left after the
 last cycle — the alerting signal), `repaired`, `repaired_in_place`,

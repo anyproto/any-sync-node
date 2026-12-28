@@ -505,6 +505,21 @@ func (mr *MockIndexStorageMockRecorder) ReadSpacesByStatus(ctx, status, iterFunc
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReadSpacesByStatus", reflect.TypeOf((*MockIndexStorage)(nil).ReadSpacesByStatus), ctx, status, iterFunc)
 }
 
+// RecentSpaces mocks base method.
+func (m *MockIndexStorage) RecentSpaces(ctx context.Context, window time.Duration, limit uint) ([]string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RecentSpaces", ctx, window, limit)
+	ret0, _ := ret[0].([]string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RecentSpaces indicates an expected call of RecentSpaces.
+func (mr *MockIndexStorageMockRecorder) RecentSpaces(ctx, window, limit any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RecentSpaces", reflect.TypeOf((*MockIndexStorage)(nil).RecentSpaces), ctx, window, limit)
+}
+
 // ReplaceStatus mocks base method.
 func (m *MockIndexStorage) ReplaceStatus(ctx context.Context, spaceId string, to nodestorage.SpaceStatus, from ...nodestorage.SpaceStatus) (bool, error) {
 	m.ctrl.T.Helper()
