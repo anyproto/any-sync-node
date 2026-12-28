@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,7 +15,10 @@ import (
 	anystore "github.com/anyproto/any-store"
 	"github.com/anyproto/any-store/anyenc"
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/testutil/anymock"
+	"github.com/anyproto/go-sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -161,6 +165,51 @@ func (t testConfig) GetArchive() Config {
 	return Config{}
 }
 
+func TestArchive_check_missingStore(t *testing.T) {
+	const spaceId = "space.id"
+	for name, openErr := range map[string]error{
+		"without data: a new copy is not refused":                               spacestorage.ErrSpaceStorageMissing,
+		"without data, a neighbour that is asked for it doesn't have it either": spacesyncproto.ErrSpaceMissing,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newFixture(t)
+			gomock.InOrder(
+				fx.indexStorage.EXPECT().FindOldestInactiveSpace(ctx, gomock.Any(), 0).Return(spaceId, nil),
+				fx.storage.EXPECT().TryLockAndOpenDb(ctx, spaceId, gomock.Any()).Return(openErr),
+				fx.indexStorage.EXPECT().SpaceStatusEntry(ctx, spaceId).Return(nodestorage.SpaceStatusEntry{Unindexed: true}, nil),
+				fx.indexStorage.EXPECT().FindOldestInactiveSpace(ctx, gomock.Any(), 0).Return("", anystore.ErrDocNotFound),
+			)
+			require.NoError(t, fx.Archive.(*archive).check(ctx))
+		})
+	}
+	// no open has seen the store go, so nodehead still has the hash
+	t.Run("no store.db: the repairer takes over", func(t *testing.T) {
+		fx := newFixture(t)
+		gomock.InOrder(
+			fx.indexStorage.EXPECT().FindOldestInactiveSpace(ctx, gomock.Any(), 0).Return(spaceId, nil),
+			fx.storage.EXPECT().TryLockAndOpenDb(ctx, spaceId, gomock.Any()).Return(spacestorage.ErrSpaceStorageMissing),
+			fx.indexStorage.EXPECT().SpaceStatusEntry(ctx, spaceId).Return(nodestorage.SpaceStatusEntry{NewHash: "hash"}, nil),
+			fx.indexStorage.EXPECT().MarkError(ctx, spaceId, gomock.Any()).Return(nil),
+		)
+		require.NoError(t, fx.Archive.(*archive).check(ctx))
+	})
+	for name, openErr := range map[string]error{
+		"damaged: the repairer takes over":                      nodestorage.ErrStoreDamaged,
+		"damaged and can't be moved away: the repairer retries": fmt.Errorf("%w; can't move", sqlite.ResultCorrupt.ToError()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newFixture(t)
+			gomock.InOrder(
+				fx.indexStorage.EXPECT().FindOldestInactiveSpace(ctx, gomock.Any(), 0).Return(spaceId, nil),
+				fx.storage.EXPECT().TryLockAndOpenDb(ctx, spaceId, gomock.Any()).Return(openErr),
+				fx.indexStorage.EXPECT().SpaceStatusEntry(ctx, spaceId).Return(nodestorage.SpaceStatusEntry{Unindexed: true}, nil),
+				fx.indexStorage.EXPECT().MarkError(ctx, spaceId, gomock.Any()).Return(nil),
+			)
+			require.NoError(t, fx.Archive.(*archive).check(ctx))
+		})
+	}
+}
+
 func TestArchive_ForceArchive(t *testing.T) {
 	fx := newFixture(t)
 	tmpDir := t.TempDir()
@@ -211,7 +260,7 @@ func TestArchive_check_StatusChanged(t *testing.T) {
 	fx.indexStorage.EXPECT().FindOldestInactiveSpace(ctx, gomock.Any(), 0).Return(spaceId, nil)
 	// the space is handed off before the archiver gets it
 	fx.storage.EXPECT().TryLockAndOpenDb(ctx, spaceId, gomock.Any()).Return(errors.New("unknown status"))
-	fx.indexStorage.EXPECT().SpaceStatus(ctx, spaceId).Return(nodestorage.SpaceStatusMoved, nil)
+	fx.indexStorage.EXPECT().SpaceStatusEntry(ctx, spaceId).Return(nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusMoved}, nil)
 	fx.indexStorage.EXPECT().FindOldestInactiveSpace(ctx, gomock.Any(), 0).Return("", anystore.ErrDocNotFound)
 	// no MarkError: the status stays
 	require.NoError(t, fx.Archive.(*archive).check(ctx))
