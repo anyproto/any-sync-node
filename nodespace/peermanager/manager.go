@@ -27,7 +27,7 @@ type responsiblePeer struct {
 type nodePeerManager struct {
 	spaceId                 string
 	responsiblePeers        []responsiblePeer
-	responsiblePeersUpdated atomic.Time
+	responsiblePeersUpdated time.Time
 	responsiblePeersMu      sync.Mutex
 	p                       *provider
 	streamPool              streampool.StreamPool
@@ -117,7 +117,7 @@ func (n *nodePeerManager) isResponsible(peerId string) bool {
 func (n *nodePeerManager) getResponsiblePeersObjects() []responsiblePeer {
 	n.responsiblePeersMu.Lock()
 	defer n.responsiblePeersMu.Unlock()
-	if len(n.responsiblePeers) != 0 && time.Since(n.responsiblePeersUpdated.Load()) < time.Minute {
+	if len(n.responsiblePeers) != 0 && time.Since(n.responsiblePeersUpdated) < time.Minute {
 		return n.responsiblePeers
 	}
 	nodeIds := n.p.nodeconf.NodeIds(n.spaceId)
@@ -126,6 +126,6 @@ func (n *nodePeerManager) getResponsiblePeersObjects() []responsiblePeer {
 	for _, peerId := range nodeIds {
 		n.responsiblePeers = append(n.responsiblePeers, responsiblePeer{peerId: peerId})
 	}
-	n.responsiblePeersUpdated.Store(time.Now())
+	n.responsiblePeersUpdated = time.Now()
 	return n.responsiblePeers
 }

@@ -74,7 +74,7 @@ type NodeStorage interface {
 	OnDeleteStorage(onDelete func(ctx context.Context, spaceId string))
 	OnWriteHash(onWrite func(ctx context.Context, spaceId, hash string))
 	// OnSpaceChange sets the callback for changes of spaces. It is called after the one of OnWriteHash,
-	// but not for IndexSpace, which only reads what the store has.
+	// but not for IndexSpace, which only reads what the store has. There is only one, to be set before Run.
 	OnSpaceChange(onChange func(spaceId string))
 	StoreDir(spaceId string) (path string)
 	DeleteSpaceStorage(ctx context.Context, spaceId string) error
