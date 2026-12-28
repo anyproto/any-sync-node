@@ -614,11 +614,10 @@ func (s *storageService) DeleteSpaceStorage(ctx context.Context, spaceId string,
 		// the data is gone: an ended ctx must not leave the space loadable
 		ctx := context.WithoutCancel(ctx)
 		if status == SpaceStatusMoved {
-			// read here: an archiver or a restore may have ended just now
-			var cur SpaceStatus
-			if cur, err = s.indexStorage.SpaceStatus(ctx, spaceId); err != nil || cur != SpaceStatusOk {
-				return
-			}
+			// an archiver, a restore or the deletion log may have written another
+			// status just now: it stays
+			_, err = s.indexStorage.ReplaceStatus(ctx, spaceId, status, SpaceStatusOk)
+			return
 		}
 		err = s.indexStorage.SetSpaceStatus(ctx, spaceId, status, "")
 	})
