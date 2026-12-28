@@ -3,6 +3,7 @@ package peermanager
 import (
 	"testing"
 
+	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/net/streampool"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
@@ -51,6 +52,8 @@ func TestReconcile_DialSlowly(t *testing.T) {
 			}
 			// the others may have got some of the changes, and marks for them
 			c.requireReconciled(t, spaceId, c.nodes[0])
+			registry := c.nodes[0].a.MustComponent(metric.CName).(metric.Metric).Registry()
+			assert.NotEmpty(t, metricValues(t, registry), "the metrics aren't registered")
 		})
 	}
 }

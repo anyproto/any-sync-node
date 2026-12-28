@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/util/periodicsync"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
@@ -348,6 +350,8 @@ func TestReconciler_FailedSyncIsRetried(t *testing.T) {
 				synced := fx.synced
 				fx.sleep(retryDelay + checkPeriod)
 				assert.Equal(t, synced+1, fx.synced)
+				assert.EqualValues(t, fx.synced, fx.stat.syncs.Load())
+				assert.EqualValues(t, 1, fx.stat.errors.Load())
 			})
 		})
 	}
@@ -391,6 +395,64 @@ func TestReconciler_LookupHangs(t *testing.T) {
 		fx.sleep(redialDelay + checkPeriod)
 		assert.Equal(t, 1, fx.peer.compared)
 	})
+}
+
+func TestReconciler_Metrics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fx := newReconcilerFixture(t)
+		registry := prometheus.NewRegistry()
+		registerMetric(fx.reconciler, registry)
+		assert.Equal(t, map[string]float64{
+			"waiting": 0, "equal": 0, "different": 0, "syncs": 0, "errors": 0, "dial_errors": 0,
+		}, metricValues(t, registry))
+
+		// each value is another one, so none can be taken for another
+		fx.owners = []string{testPeer, otherPeer}
+		fx.setHeads("aa", "aa")
+		fx.setHead(testSpace, "bb")
+		fx.isOpen = func(string) bool { return false }
+		fx.onSync = func(_ context.Context, spaceId string) error {
+			fx.setHead(spaceId, "aa")
+			return nil
+		}
+		fx.peer.err = errors.New("overloaded")
+		fx.spaceChanged(testSpace)
+		fx.sleep(compareDelay + 3*retryDelay + 2*checkPeriod)
+		fx.peer.err = nil
+		for i := range 3 {
+			fx.spaceChanged(testSpace + strconv.Itoa(i))
+		}
+		fx.sleep(10 * time.Minute)
+		fx.spaceChanged(testSpace)
+		fx.sleep(10 * time.Minute)
+
+		values := metricValues(t, registry)
+		assert.Greater(t, values["dial_errors"], float64(5))
+		delete(values, "dial_errors")
+		assert.Equal(t, map[string]float64{
+			"syncs": 1,
+			// the second time is before the load
+			"different": 2,
+			"errors":    3,
+			// all of them for the peer that can't be reached
+			"waiting": 4,
+			"equal":   5,
+		}, values)
+	})
+}
+
+// metricValues returns the values of the reconciler's metrics
+func metricValues(t *testing.T, registry *prometheus.Registry) map[string]float64 {
+	t.Helper()
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	values := make(map[string]float64)
+	for _, family := range families {
+		if name, ok := strings.CutPrefix(family.GetName(), "node_reconciler_"); ok {
+			values[name] = family.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	return values
 }
 
 func TestReconciler_SyncEndsConnection(t *testing.T) {
@@ -526,6 +588,7 @@ func TestReconciler_OwnerChangesDuringLoad(t *testing.T) {
 		assert.Equal(t, 2, fx.peer.compared)
 		assert.Equal(t, 1, fx.loadCount())
 		assert.Zero(t, fx.synced)
+		assert.Zero(t, fx.stat.syncs.Load())
 	})
 }
 
@@ -610,7 +673,7 @@ func newReconcilerFixture(t *testing.T) *reconcilerFixture {
 		loads:    rate.NewLimiter(loadsPerSecond, 1),
 		peers:    make(map[string]*peerMarks),
 	}
-	fx.loop = periodicsync.NewPeriodicSyncDuration(checkPeriod, 0, fx.check, log)
+	fx.loop = periodicsync.NewPeriodicSyncDuration(checkPeriod, 0, fx.check, reconcilerLog)
 	fx.run()
 	t.Cleanup(func() { require.NoError(t, fx.close(ctx)) })
 	return fx

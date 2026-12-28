@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
@@ -48,6 +50,9 @@ const (
 	loadsPerSecond = 1
 )
 
+// reconcilerLog has a name of its own, because log has a line for every message that is sent
+var reconcilerLog = logger.NewNamed(CName + ".reconciler")
+
 // reconciler compares changed spaces with their other owners and syncs the copies that differ.
 // A broadcast can be dropped by any full queue on its way, mostly without an error for the sender,
 // and an idle space is closed before its next head sync.
@@ -63,6 +68,7 @@ type reconciler struct {
 
 	loop periodicsync.PeriodicSync
 	wg   sync.WaitGroup
+	stat reconcilerStat
 }
 
 // peerMarks holds the spaces to compare with one peer
@@ -134,7 +140,10 @@ func newReconciler(a *app.App) *reconciler {
 		loads:    rate.NewLimiter(loadsPerSecond, 1),
 		peers:    make(map[string]*peerMarks),
 	}
-	r.loop = periodicsync.NewPeriodicSyncDuration(checkPeriod, 0, r.check, log)
+	r.loop = periodicsync.NewPeriodicSyncDuration(checkPeriod, 0, r.check, reconcilerLog)
+	if m := a.Component(metric.CName); m != nil {
+		registerMetric(r, m.(metric.Metric).Registry())
+	}
 	a.MustComponent(spacestorage.CName).(nodestorage.NodeStorage).OnSpaceChange(r.spaceChanged)
 	return r
 }
@@ -215,7 +224,8 @@ func (r *reconciler) work(ctx context.Context, peerId string, marks *peerMarks) 
 	}()
 	p, err := r.dial(ctx, peerId)
 	if err != nil {
-		log.InfoCtx(ctx, "can't compare spaces: no connection to peer", zap.String("peerId", peerId), zap.Error(err))
+		r.stat.dialErrors.Add(1)
+		reconcilerLog.InfoCtx(ctx, "can't compare spaces: no connection to peer", zap.String("peerId", peerId), zap.Error(err))
 		r.prune(peerId, marks)
 		return
 	}
@@ -273,6 +283,16 @@ func (r *reconciler) finish(marks *peerMarks, spaceId string, next mark, again b
 	}
 }
 
+// waiting returns the number of marks
+func (r *reconciler) waiting() (n int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, p := range r.peers {
+		n += len(p.marks)
+	}
+	return
+}
+
 // isShared tells if this node has the space and both nodes are its owners
 func (r *reconciler) isShared(spaceId, peerId string) bool {
 	if !r.nodeConf.IsResponsible(spaceId) || !slices.Contains(r.nodeConf.NodeIds(spaceId), peerId) {
@@ -288,15 +308,18 @@ func (r *reconciler) reconcile(ctx context.Context, p peer.Peer, spaceId string,
 	if !r.isShared(spaceId, p.Id()) {
 		return m, false
 	}
-	log := log.With(zap.String("spaceId", spaceId), zap.String("peerId", p.Id()))
+	log := reconcilerLog.With(zap.String("spaceId", spaceId), zap.String("peerId", p.Id()))
 	found, err := r.compare(ctx, p, spaceId)
 	if err != nil {
+		r.stat.errors.Add(1)
 		log.InfoCtx(ctx, "can't compare space", zap.Error(err))
 		return m.later(), true
 	}
 	if found.local == found.remote {
+		r.stat.equal.Add(1)
 		return m, false
 	}
+	r.stat.different.Add(1)
 	if found != m.heads {
 		// the last sync had an effect, so the next one is worth trying soon
 		m.heads, m.delay = found, 0
@@ -313,6 +336,7 @@ func (r *reconciler) reconcile(ctx context.Context, p peer.Peer, spaceId string,
 	}
 	log.InfoCtx(ctx, "copies of the space differ, sync", zap.Bool("open", open), zap.Duration("backoff", m.delay))
 	if err = r.sync(ctx, p, spaceId); err != nil {
+		r.stat.errors.Add(1)
 		log.InfoCtx(ctx, "can't sync space", zap.Error(err))
 	}
 	// a sync goes on in the background, only the next comparison tells its result
@@ -352,6 +376,7 @@ func (r *reconciler) sync(ctx context.Context, p peer.Peer, spaceId string) erro
 	if !r.isShared(spaceId, p.Id()) {
 		return nil
 	}
+	r.stat.syncs.Add(1)
 	return sp.SyncHeads(ctxWithOnlyPeer(ctx, p))
 }
 
