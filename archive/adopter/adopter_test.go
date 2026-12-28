@@ -95,6 +95,18 @@ func TestAdopter_AdoptArchive(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, nodesyncproto.AdoptArchiveResult_AdoptArchiveAlreadyHaveSame, resp.Result)
 	})
+	t.Run("already have a db that isn't indexed: not acked", func(t *testing.T) {
+		fx := newFixture(t)
+		req := adoptReq()
+		req.NewHash = ""
+		fx.expectNodePeer()
+		fx.indexStorage.EXPECT().SpaceStatusEntry(ctx, req.SpaceId).Return(nodestorage.SpaceStatusEntry{Unindexed: true}, nil)
+		fx.storage.EXPECT().SpaceExists(req.SpaceId).Return(true)
+
+		resp, err := fx.AdoptArchive(ctx, req)
+		require.NoError(t, err)
+		assert.Equal(t, nodesyncproto.AdoptArchiveResult_AdoptArchiveAlreadyHaveDiverged, resp.Result)
+	})
 	t.Run("already have archived with object", func(t *testing.T) {
 		fx := newFixture(t)
 		req := adoptReq()

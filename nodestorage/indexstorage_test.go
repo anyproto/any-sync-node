@@ -203,6 +203,79 @@ func TestIndexStorage_MarkError(t *testing.T) {
 	assert.Equal(t, SpaceStatusError, status)
 }
 
+func TestIndexStorage_Unindex(t *testing.T) {
+	fx, err := createTestIndexStorage(ctx, t.TempDir())
+	require.NoError(t, err)
+	defer fx.Close()
+	hashes := func() (res map[string]string) {
+		res = map[string]string{}
+		require.NoError(t, fx.ReadHashes(ctx, func(update SpaceUpdate) (bool, error) {
+			res[update.SpaceId] = update.NewHash
+			return true, nil
+		}))
+		return
+	}
+
+	require.NoError(t, fx.Unindex(ctx, "unknown"))
+	require.NoError(t, fx.UpdateHash(ctx, SpaceUpdate{SpaceId: "space1", NewHash: "hash"}))
+	require.NoError(t, fx.Unindex(ctx, "space1"))
+	assert.Empty(t, hashes())
+	// a new copy must not be refused, nor taken for the lost store
+	entry, err := fx.SpaceStatusEntry(ctx, "space1")
+	require.NoError(t, err)
+	assert.Equal(t, SpaceStatusOk, entry.Status)
+	assert.True(t, entry.Unindexed)
+	assert.Empty(t, entry.NewHash)
+
+	require.NoError(t, fx.UpdateHash(ctx, SpaceUpdate{SpaceId: "space1", NewHash: "newHash"}))
+	assert.Equal(t, map[string]string{"space1": "newHash"}, hashes())
+	entry, err = fx.SpaceStatusEntry(ctx, "space1")
+	require.NoError(t, err)
+	assert.False(t, entry.Unindexed)
+
+	for _, other := range []SpaceStatus{SpaceStatusRemove, SpaceStatusRemovePrepare, SpaceStatusArchived, SpaceStatusError} {
+		require.NoError(t, fx.SetSpaceStatus(ctx, "space1", other, ""))
+		require.Error(t, fx.Unindex(ctx, "space1"))
+		require.Error(t, fx.DeleteSpaceEntry(ctx, "space1"))
+		status, err := fx.SpaceStatus(ctx, "space1")
+		require.NoError(t, err)
+		assert.Equal(t, other, status)
+	}
+	require.NoError(t, fx.SetSpaceStatus(ctx, "space1", SpaceStatusOk, ""))
+	require.NoError(t, fx.DeleteSpaceEntry(ctx, "space1"))
+	_, err = fx.SpaceStatusEntry(ctx, "space1")
+	require.ErrorIs(t, err, anystore.ErrDocNotFound)
+	require.NoError(t, fx.DeleteSpaceEntry(ctx, "space1"))
+}
+
+func TestIndexStorage_SwapSpaceStatus(t *testing.T) {
+	fx, err := createTestIndexStorage(ctx, t.TempDir())
+	require.NoError(t, err)
+	defer fx.Close()
+	requireStatus := func(want SpaceStatus) {
+		t.Helper()
+		entry, err := fx.SpaceStatusEntry(ctx, "space1")
+		require.NoError(t, err)
+		require.Equal(t, want, entry.Status)
+		require.Equal(t, "hash", entry.NewHash)
+	}
+
+	require.NoError(t, fx.UpdateHash(ctx, SpaceUpdate{SpaceId: "space1", NewHash: "hash"}))
+	require.NoError(t, fx.SwapSpaceStatus(ctx, "space1", SpaceStatusOk, SpaceStatusError))
+	requireStatus(SpaceStatusError)
+	require.NoError(t, fx.SwapSpaceStatus(ctx, "space1", SpaceStatusError, SpaceStatusOk))
+	requireStatus(SpaceStatusOk)
+	// a damaged store is unindexed when it is opened
+	require.NoError(t, fx.Unindex(ctx, "space1"))
+	require.NoError(t, fx.SwapSpaceStatus(ctx, "space1", SpaceStatusOk, SpaceStatusError))
+	requireStatus(SpaceStatusError)
+
+	require.NoError(t, fx.SetSpaceStatus(ctx, "space1", SpaceStatusRemovePrepare, ""))
+	require.Error(t, fx.SwapSpaceStatus(ctx, "space1", SpaceStatusOk, SpaceStatusError))
+	require.Error(t, fx.SwapSpaceStatus(ctx, "space1", SpaceStatusError, SpaceStatusOk))
+	requireStatus(SpaceStatusRemovePrepare)
+}
+
 func createTestIndexStorage(ctx context.Context, tempDir string) (IndexStorage, error) {
 	dbPath := filepath.Join(tempDir, "test_index")
 	err := os.MkdirAll(dbPath, 0755)

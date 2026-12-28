@@ -88,8 +88,9 @@ func (a *archive) sweepDecision(ctx context.Context, index nodestorage.IndexStor
 	case nodestorage.SpaceStatusOk:
 		// restore/handoff leftover — but only when the live db actually exists
 		// locally; a status of Ok without a db (e.g. a cancelled deletion of an
-		// archived space) means the object may be our only copy
-		return a.storageProvider.SpaceExists(name), nil
+		// archived space) means the object may be our only copy. The same holds
+		// for a db that isn't indexed yet
+		return !entry.Unindexed && a.storageProvider.SpaceExists(name), nil
 	default:
 		// Archived backs the space; RemovePrepare may be cancelled;
 		// Error/NotResponsible are left for the operator

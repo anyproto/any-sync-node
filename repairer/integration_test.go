@@ -1,13 +1,16 @@
 package repairer
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	anystore "github.com/anyproto/any-store"
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
@@ -47,6 +50,97 @@ func TestIntegration_RepairFlows(t *testing.T) {
 		assert.Contains(t, quarantined[0].Name(), spaceId)
 		fx.assertRepairedOnA(t, spaceId)
 	})
+	t.Run("corrupted db, no copy elsewhere: keep Error", func(t *testing.T) {
+		fx := newIntFixture(t)
+		const spaceId = "only.here"
+		fx.corruptSpaceOnA(t, spaceId)
+
+		// the second cycle must not take it for a space that never existed
+		for range 2 {
+			require.ErrorIs(t, fx.repairerA.repairSpace(spaceId), errNoValidCopy)
+			entry, err := fx.storageA.IndexStorage().SpaceStatusEntry(ctx, spaceId)
+			require.NoError(t, err)
+			assert.Equal(t, nodestorage.SpaceStatusError, entry.Status)
+			assert.Equal(t, "corrupt", entry.NewHash)
+		}
+		quarantined, err := os.ReadDir(filepath.Join(fx.dirA, ".quarantine"))
+		require.NoError(t, err)
+		require.Len(t, quarantined, 1)
+	})
+	t.Run("db damaged while in use, opened by the archiver: replaced from neighbor", func(t *testing.T) {
+		fx := newIntFixture(t)
+		spaceId := fx.genSpaceOnB(t)
+		require.NoError(t, fx.repairerA.coldSync.Sync(ctx, spaceId, "nodeB"))
+		require.NoError(t, fx.storageA.IndexSpace(ctx, spaceId, true))
+		require.NoError(t, fx.storageA.ForceRemove(spaceId))
+		// overwrite the page that lists the collections
+		const pageSize = 4096
+		f, err := os.OpenFile(filepath.Join(fx.storageA.StoreDir(spaceId), "store.db"), os.O_RDWR, 0)
+		require.NoError(t, err)
+		_, err = f.WriteAt(bytes.Repeat([]byte{0xff}, pageSize), pageSize)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+
+		// as the archiver does it
+		err = fx.storageA.TryLockAndOpenDb(ctx, spaceId, func(anystore.DB) error { return nil })
+		require.ErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
+		require.NoError(t, fx.storageA.IndexStorage().MarkError(ctx, spaceId, err.Error()))
+
+		fx.repairerA.repairCycle()
+		assert.Equal(t, uint32(1), fx.repairerA.stat.repaired.Load())
+		fx.assertRepairedOnA(t, spaceId)
+		quarantined, err := os.ReadDir(filepath.Join(fx.dirA, ".quarantine"))
+		require.NoError(t, err)
+		require.Len(t, quarantined, 1)
+	})
+	for name, tt := range map[string]struct {
+		duringPull func(fx *intFixture) error
+		want       nodestorage.SpaceStatus
+	}{
+		"stopped during the pull: stays Error": {
+			duringPull: func(fx *intFixture) error {
+				fx.repairerA.runCtxCancel()
+				return context.Canceled
+			},
+			want: nodestorage.SpaceStatusError,
+		},
+		"deleted during the pull: stays deleted": {
+			duringPull: func(fx *intFixture) error {
+				return errors.Join(spacestorage.ErrSpaceStorageMissing,
+					fx.storageA.IndexStorage().SetSpaceStatus(ctx, "a.space", nodestorage.SpaceStatusRemovePrepare, "1"))
+			},
+			want: nodestorage.SpaceStatusRemovePrepare,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newIntFixture(t)
+			fx.corruptSpaceOnA(t, "a.space")
+			fx.repairerA.coldSync = pullFunc{do: func() error { return tt.duringPull(fx) }}
+
+			require.Error(t, fx.repairerA.repairSpace("a.space"))
+
+			entry, err := fx.storageA.IndexStorage().SpaceStatusEntry(ctx, "a.space")
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, entry.Status)
+			assert.Equal(t, "corrupt", entry.NewHash)
+		})
+	}
+	t.Run("deleted while the db is checked: the db stays", func(t *testing.T) {
+		fx := newIntFixture(t)
+		fx.corruptSpaceOnA(t, "a.space")
+		index := fx.storageA.IndexStorage()
+		fx.repairerA.storage = indexSpaceFunc{NodeStorage: fx.storageA, do: func() error {
+			require.NoError(t, index.SetSpaceStatus(ctx, "a.space", nodestorage.SpaceStatusRemovePrepare, "1"))
+			return errors.New("space status is 2")
+		}}
+
+		require.Error(t, fx.repairerA.repairSpace("a.space"))
+
+		status, err := index.SpaceStatus(ctx, "a.space")
+		require.NoError(t, err)
+		assert.Equal(t, nodestorage.SpaceStatusRemovePrepare, status)
+		assert.True(t, fx.storageA.SpaceExists("a.space"))
+	})
 	t.Run("missing db file: pulled from neighbor", func(t *testing.T) {
 		fx := newIntFixture(t)
 		spaceId := fx.genSpaceOnB(t)
@@ -73,6 +167,20 @@ func TestIntegration_RepairFlows(t *testing.T) {
 		assert.Equal(t, uint32(1), fx.repairerA.stat.droppedEntries.Load())
 	})
 }
+
+type pullFunc struct {
+	coldsync.ColdSync
+	do func() error
+}
+
+func (p pullFunc) Sync(context.Context, string, string) error { return p.do() }
+
+type indexSpaceFunc struct {
+	nodestorage.NodeStorage
+	do func() error
+}
+
+func (i indexSpaceFunc) IndexSpace(context.Context, string, bool) error { return i.do() }
 
 type intFixture struct {
 	appA, appB *app.App

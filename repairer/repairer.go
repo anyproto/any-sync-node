@@ -7,6 +7,7 @@ import (
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
@@ -25,6 +26,9 @@ const (
 	defaultRepairIntervalMinutes = 60
 	// spaceRepairTimeout bounds a single space repair (quarantine + cold pull)
 	spaceRepairTimeout = time.Minute * 10
+	// restoreStatusTimeout bounds the write that sets a space back to Error; the
+	// index can be busy with another write
+	restoreStatusTimeout = time.Minute
 )
 
 func New() Repairer {
@@ -158,13 +162,18 @@ func (r *repairer) repairSpace(spaceId string) (err error) {
 		return
 	}
 	// the space must be openable for validation, and Error status blocks
-	// opening; on any failure below the status flips back to Error
-	if err = index.SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusOk, ""); err != nil {
+	// opening; on any failure below the status flips back to Error. A deletion
+	// that comes in before or during the repair keeps its status
+	if err = index.SwapSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusError, nodestorage.SpaceStatusOk); err != nil {
 		return
 	}
 	defer func() {
 		if err != nil {
-			if sErr := index.SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusError, ""); sErr != nil {
+			// a repair that is cancelled needs the write too: no later cycle would
+			// pick up a space that stays Ok
+			restoreCtx, restoreCancel := context.WithTimeout(context.WithoutCancel(ctx), restoreStatusTimeout)
+			defer restoreCancel()
+			if sErr := index.SwapSpaceStatus(restoreCtx, spaceId, nodestorage.SpaceStatusOk, nodestorage.SpaceStatusError); sErr != nil {
 				log.Error("can't restore error status", zap.String("spaceId", spaceId), zap.Error(sErr))
 			}
 		}
@@ -173,18 +182,30 @@ func (r *repairer) repairSpace(spaceId string) (err error) {
 	if r.storage.SpaceExists(spaceId) {
 		// the error may have been transient (e.g. a failed archive upload):
 		// if the db opens and indexes fine, the space is healthy in place
-		if ipErr := r.storage.IndexSpace(ctx, spaceId, true); ipErr == nil {
+		ipErr := r.storage.IndexSpace(ctx, spaceId, true)
+		if ipErr == nil {
 			log.Info("space repaired in place", zap.String("spaceId", spaceId))
 			r.stat.repairedInPlace.Add(1)
 			return nil
 		}
-		// genuinely broken: park the data for the operator and pull a fresh copy
-		quarantinePath, qErr := r.storage.QuarantineSpace(ctx, spaceId)
-		if qErr != nil {
-			return qErr
+		if ctx.Err() != nil {
+			// cancelled: that says nothing about the db
+			return ipErr
+		}
+		if status, sErr := index.SpaceStatus(ctx, spaceId); sErr != nil || status != nodestorage.SpaceStatusOk {
+			// for example deleted meanwhile: the db isn't ours to move any more
+			return errors.Join(ipErr, sErr)
+		}
+		// genuinely broken: park the data for the operator and pull a fresh copy.
+		// A damaged db is in quarantine already since it was opened
+		if !errors.Is(ipErr, spacestorage.ErrSpaceStorageMissing) {
+			quarantinePath, qErr := r.storage.QuarantineSpace(ctx, spaceId)
+			if qErr != nil {
+				return qErr
+			}
+			log.Warn("corrupted space quarantined", zap.String("spaceId", spaceId), zap.String("path", quarantinePath))
 		}
 		r.stat.quarantined.Add(1)
-		log.Warn("corrupted space quarantined", zap.String("spaceId", spaceId), zap.String("path", quarantinePath))
 	}
 
 	// pull a valid copy from a responsible neighbor
