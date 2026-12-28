@@ -192,6 +192,10 @@ func (r *repairer) repairSpace(spaceId string) (err error) {
 			// cancelled: that says nothing about the db
 			return ipErr
 		}
+		if status, sErr := index.SpaceStatus(ctx, spaceId); sErr != nil || status != nodestorage.SpaceStatusOk {
+			// for example deleted meanwhile: the db isn't ours to move any more
+			return errors.Join(ipErr, sErr)
+		}
 		// genuinely broken: park the data for the operator and pull a fresh copy.
 		// A damaged db is in quarantine already since it was opened
 		if !errors.Is(ipErr, spacestorage.ErrSpaceStorageMissing) {

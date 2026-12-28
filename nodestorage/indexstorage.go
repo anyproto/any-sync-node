@@ -259,13 +259,32 @@ func (d *indexStorage) SwapSpaceStatus(ctx context.Context, spaceId string, from
 // DeleteSpaceEntry removes the index entry entirely (unlike the deletion flow
 // it leaves no tombstone). Used to garbage-collect entries of spaces that
 // never durably existed anywhere, e.g. leftovers of an uncommitted space push.
+// It fails for any status but Ok, for example when the space is being deleted.
 func (d *indexStorage) DeleteSpaceEntry(ctx context.Context, spaceId string) (err error) {
-	err = d.spaceColl.DeleteId(ctx, spaceId)
-	if errors.Is(err, anystore.ErrDocNotFound) {
-		return nil
+	tx, err := d.db.WriteTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+	ctx = tx.Context()
+
+	status, err := d.SpaceStatus(ctx, spaceId)
+	if err != nil {
+		return err
+	}
+	if status != SpaceStatusOk {
+		return fmt.Errorf("space status is %d", status)
+	}
+	if err = d.spaceColl.DeleteId(ctx, spaceId); err != nil {
+		if errors.Is(err, anystore.ErrDocNotFound) {
+			return nil
+		}
+		return err
 	}
 	d.lastAccessCache.Delete(spaceId)
-	return err
+	return tx.Commit()
 }
 
 // Unindex makes a space count as unknown, because its store is lost: ReadHashes

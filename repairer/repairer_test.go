@@ -43,6 +43,7 @@ func TestRepairer_RepairSpace(t *testing.T) {
 		fx.storage.EXPECT().SpaceExists(spaceId).Return(true)
 		// in-place validation fails: db is corrupted
 		fx.storage.EXPECT().IndexSpace(gomock.Any(), spaceId, true).Return(errors.New("malformed database"))
+		fx.indexStorage.EXPECT().SpaceStatus(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusOk, nil)
 		fx.storage.EXPECT().QuarantineSpace(gomock.Any(), spaceId).Return("/quarantine/err.space-1", nil)
 		fx.nodeConf.EXPECT().NodeIds(spaceId).Return([]string{"p1", "p2"})
 		// first peer fails, second delivers

@@ -231,10 +231,16 @@ func TestIndexStorage_Unindex(t *testing.T) {
 	for _, other := range []SpaceStatus{SpaceStatusRemove, SpaceStatusRemovePrepare, SpaceStatusArchived, SpaceStatusError} {
 		require.NoError(t, fx.SetSpaceStatus(ctx, "space1", other, ""))
 		require.Error(t, fx.Unindex(ctx, "space1"))
+		require.Error(t, fx.DeleteSpaceEntry(ctx, "space1"))
 		status, err = fx.SpaceStatus(ctx, "space1")
 		require.NoError(t, err)
 		assert.Equal(t, other, status)
 	}
+	require.NoError(t, fx.SetSpaceStatus(ctx, "space1", SpaceStatusOk, ""))
+	require.NoError(t, fx.DeleteSpaceEntry(ctx, "space1"))
+	_, err = fx.SpaceStatusEntry(ctx, "space1")
+	require.ErrorIs(t, err, anystore.ErrDocNotFound)
+	require.NoError(t, fx.DeleteSpaceEntry(ctx, "space1"))
 }
 
 func TestIndexStorage_SwapSpaceStatus(t *testing.T) {

@@ -125,6 +125,22 @@ func TestIntegration_RepairFlows(t *testing.T) {
 			assert.Equal(t, "corrupt", entry.NewHash)
 		})
 	}
+	t.Run("deleted while the db is checked: the db stays", func(t *testing.T) {
+		fx := newIntFixture(t)
+		fx.corruptSpaceOnA(t, "a.space")
+		index := fx.storageA.IndexStorage()
+		fx.repairerA.storage = indexSpaceFunc{NodeStorage: fx.storageA, do: func() error {
+			require.NoError(t, index.SetSpaceStatus(ctx, "a.space", nodestorage.SpaceStatusRemovePrepare, "1"))
+			return errors.New("space status is 2")
+		}}
+
+		require.Error(t, fx.repairerA.repairSpace("a.space"))
+
+		status, err := index.SpaceStatus(ctx, "a.space")
+		require.NoError(t, err)
+		assert.Equal(t, nodestorage.SpaceStatusRemovePrepare, status)
+		assert.True(t, fx.storageA.SpaceExists("a.space"))
+	})
 	t.Run("missing db file: pulled from neighbor", func(t *testing.T) {
 		fx := newIntFixture(t)
 		spaceId := fx.genSpaceOnB(t)
@@ -158,6 +174,13 @@ type pullFunc struct {
 }
 
 func (p pullFunc) Sync(context.Context, string, string) error { return p.do() }
+
+type indexSpaceFunc struct {
+	nodestorage.NodeStorage
+	do func() error
+}
+
+func (i indexSpaceFunc) IndexSpace(context.Context, string, bool) error { return i.do() }
 
 type intFixture struct {
 	appA, appB *app.App
