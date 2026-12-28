@@ -705,12 +705,15 @@ func TestStorageService_DeleteQuarantined(t *testing.T) {
 
 func TestIsDamaged(t *testing.T) {
 	for _, code := range []sqlite.ResultCode{sqlite.ResultCorrupt, sqlite.ResultCorrupt | 3<<8 /* SQLITE_CORRUPT_INDEX */, sqlite.ResultNotADB} {
-		assert.True(t, isDamaged(fmt.Errorf("open: %w", code.ToError())), "%s", code)
+		assert.True(t, IsDamaged(fmt.Errorf("open: %w", code.ToError())), "%s", code)
 	}
 	for _, code := range []sqlite.ResultCode{sqlite.ResultInterrupt, sqlite.ResultBusy, sqlite.ResultIOErr, sqlite.ResultFull, sqlite.ResultCantOpen} {
-		assert.False(t, isDamaged(fmt.Errorf("open: %w", code.ToError())), "%s", code)
+		assert.False(t, IsDamaged(fmt.Errorf("open: %w", code.ToError())), "%s", code)
 	}
-	assert.False(t, isDamaged(context.Canceled))
+	assert.True(t, IsDamaged(ErrStoreDamaged))
+	assert.False(t, IsDamaged(ErrStoreEmpty))
+	assert.False(t, IsDamaged(spacestorage.ErrSpaceStorageMissing))
+	assert.False(t, IsDamaged(context.Canceled))
 }
 
 type indexSpy struct {
@@ -725,6 +728,150 @@ func (i *indexSpy) Unindex(ctx context.Context, spaceId string) (err error) {
 		i.beforeUnindex()
 	}
 	return i.IndexStorage.Unindex(ctx, spaceId)
+}
+
+// replaceWithNewDb leaves a checkpointed db with only any-store's own tables.
+func replaceWithNewDb(t *testing.T, ss *storageService, spaceId string) {
+	t.Helper()
+	require.NoError(t, ss.ForceRemove(spaceId))
+	require.NoError(t, os.RemoveAll(ss.StoreDir(spaceId)))
+	db, err := ss.createDb(ctx, spaceId)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+}
+
+func indexedHashes(t *testing.T, ss *storageService, spaceId string) (hashes []string) {
+	t.Helper()
+	require.NoError(t, ss.IndexStorage().ReadHashes(ctx, func(update SpaceUpdate) (bool, error) {
+		if update.SpaceId == spaceId {
+			hashes = append(hashes, update.NewHash)
+		}
+		return true, nil
+	}))
+	return hashes
+}
+
+func quarantined(t *testing.T, ss *storageService) (names []string) {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(ss.rootPath, ".quarantine"))
+	if !errors.Is(err, os.ErrNotExist) {
+		require.NoError(t, err)
+	}
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
+}
+
+func TestStorageService_emptyStore(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lose func(t *testing.T, ss *storageService, spaceId string)
+	}{
+		{name: "first page only", lose: func(t *testing.T, ss *storageService, spaceId string) {
+			CutPower(t, ss, spaceId)
+		}},
+		{name: "empty file", lose: func(t *testing.T, ss *storageService, spaceId string) {
+			CutPower(t, ss, spaceId)
+			require.NoError(t, os.Truncate(ss.dbPath(spaceId), 0))
+		}},
+		{name: "first page and an unusable log", lose: func(t *testing.T, ss *storageService, spaceId string) {
+			CutPower(t, ss, spaceId)
+			require.NoError(t, os.WriteFile(ss.dbPath(spaceId)+"-wal", make([]byte, 8192), 0o644))
+		}},
+		{name: "only any-store's own tables", lose: func(t *testing.T, ss *storageService, spaceId string) {
+			replaceWithNewDb(t, ss, spaceId)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ss := newStorageService(t)
+			defer ss.Close(ctx)
+			payload := NewStorageCreatePayload(t)
+			spaceId := CreateIndexedStorage(t, ss, payload, "hash")
+			require.Equal(t, []string{"hash"}, indexedHashes(t, ss, spaceId))
+			tc.lose(t, ss, spaceId)
+			var deleted []string
+			ss.OnDeleteStorage(func(_ context.Context, id string) { deleted = append(deleted, id) })
+
+			_, err := ss.WaitSpaceStorage(ctx, spaceId)
+			require.Equal(t, spacestorage.ErrSpaceStorageMissing, err)
+			assert.NoDirExists(t, ss.StoreDir(spaceId))
+			assert.Len(t, quarantined(t, ss), 1)
+			assert.Equal(t, []string{spaceId}, deleted)
+			assert.Empty(t, indexedHashes(t, ss, spaceId))
+
+			// a client can push the space again
+			store, err := ss.CreateSpaceStorage(ctx, payload)
+			require.NoError(t, err)
+			require.NoError(t, store.Close(ctx))
+		})
+	}
+	for _, version := range []int{0, 1} {
+		t.Run(fmt.Sprintf("a store with data and version %d is kept", version), func(t *testing.T) {
+			ss := newStorageService(t)
+			defer ss.Close(ctx)
+			const spaceId = "spaceId"
+			require.NoError(t, os.MkdirAll(ss.StoreDir(spaceId), 0o755))
+			conn, err := sqlite.OpenConn(ss.dbPath(spaceId))
+			require.NoError(t, err)
+			require.NoError(t, sqlitex.ExecuteScript(conn, fmt.Sprintf("CREATE TABLE data (id); PRAGMA user_version = %d;", version), nil))
+			require.NoError(t, conn.Close())
+			require.NoError(t, ss.IndexStorage().UpdateHash(ctx, SpaceUpdate{SpaceId: spaceId, NewHash: "hash"}))
+
+			_, err = ss.WaitSpaceStorage(ctx, spaceId)
+			require.ErrorIs(t, err, anystore.ErrIncompatibleVersion)
+			assert.True(t, ss.SpaceExists(spaceId))
+			assert.Equal(t, []string{"hash"}, indexedHashes(t, ss, spaceId))
+		})
+	}
+	t.Run("a request that ends meanwhile leaves the space missing", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		spaceId := CreateIndexedStorage(t, ss, NewStorageCreatePayload(t), "hash")
+		CutPower(t, ss, spaceId)
+		reqCtx, cancel := context.WithCancel(ctx)
+		// the hash is gone and the store is still there
+		ss.OnDeleteStorage(func(context.Context, string) { cancel() })
+
+		// loadFunc is called directly: ocache derives its own ctx from the caller's
+		_, err := ss.loadFunc(reqCtx, spaceId)
+		require.Error(t, reqCtx.Err())
+		require.Equal(t, spacestorage.ErrSpaceStorageMissing, err)
+		assert.False(t, ss.SpaceExists(spaceId))
+		assert.Empty(t, indexedHashes(t, ss, spaceId))
+	})
+	t.Run("a store that can't be moved is tried again at the next start", func(t *testing.T) {
+		dir := t.TempDir()
+		ss := newStorageServiceWithDir(t, dir)
+		spaceId := CreateIndexedStorage(t, ss, NewStorageCreatePayload(t), "hash")
+		CutPower(t, ss, spaceId)
+		quarantine := filepath.Join(ss.rootPath, ".quarantine")
+		require.NoError(t, os.WriteFile(quarantine, nil, 0o644))
+		_, err := ss.WaitSpaceStorage(ctx, spaceId)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
+		assert.Empty(t, indexedHashes(t, ss, spaceId))
+		require.NoError(t, ss.Close(ctx))
+
+		require.NoError(t, os.Remove(quarantine))
+		ss = newStorageServiceWithDir(t, dir)
+		defer ss.Close(ctx)
+		assert.False(t, ss.SpaceExists(spaceId))
+		assert.Len(t, quarantined(t, ss), 1)
+	})
+	t.Run("not indexed: gone after a restart", func(t *testing.T) {
+		dir := t.TempDir()
+		ss := newStorageServiceWithDir(t, dir)
+		spaceId := CreateIndexedStorage(t, ss, NewStorageCreatePayload(t), "hash")
+		CutPower(t, ss, spaceId)
+		require.NoError(t, ss.IndexStorage().DeleteSpaceEntry(ctx, spaceId))
+		require.NoError(t, ss.Close(ctx))
+
+		ss, err := startStorageService(t, dir, "")
+		require.NoError(t, err)
+		defer ss.Close(ctx)
+		assert.False(t, ss.SpaceExists(spaceId))
+	})
 }
 
 func TestStorageService_IndexSpace(t *testing.T) {

@@ -23,6 +23,7 @@ import (
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/util/slice"
 	"github.com/anyproto/go-sqlite"
+	"github.com/anyproto/go-sqlite/sqlitex"
 	"go.uber.org/zap"
 )
 
@@ -42,7 +43,12 @@ var (
 	// service pulls or creates a missing space
 	ErrStatusDeleted = errors.New("space is deleted or will be")
 
-	errNoCollections = errors.New("store has no collections")
+	// ErrStoreDamaged is ErrSpaceStorageMissing for a store that held data: the open
+	// that returns it has moved the store to the quarantine.
+	ErrStoreDamaged = fmt.Errorf("space store is damaged: %w", spacestorage.ErrSpaceStorageMissing)
+	// ErrStoreEmpty is returned for a fetched copy, and for a store that can't be taken
+	// away. Otherwise a space whose store held no data is just missing.
+	ErrStoreEmpty = errors.New("store has no collections")
 )
 
 func New() NodeStorage {
@@ -285,7 +291,7 @@ func (s *storageService) IndexStorage() IndexStorage {
 }
 
 func (s *storageService) openDb(ctx context.Context, id string) (db anystore.DB, err error) {
-	dbPath := filepath.Join(s.StoreDir(id), "store.db")
+	dbPath := s.dbPath(id)
 	if _, err := os.Stat(dbPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, spacestorage.ErrSpaceStorageMissing
@@ -298,11 +304,17 @@ func (s *storageService) openDb(ctx context.Context, id string) (db anystore.DB,
 // openNonEmptyDb opens the store of an existing space, which has collections.
 func (s *storageService) openNonEmptyDb(ctx context.Context, id string) (db anystore.DB, err error) {
 	if db, err = s.openDb(ctx, id); err != nil {
+		// a power loss can leave a new store with its first page only, which any-store refuses
+		if errors.Is(err, anystore.ErrIncompatibleVersion) {
+			if empty, _ := isEmptyStore(s.dbPath(id)); empty {
+				err = ErrStoreEmpty
+			}
+		}
 		return nil, err
 	}
 	collNames, err := db.GetCollectionNames(ctx)
 	if err == nil && len(collNames) == 0 {
-		err = errNoCollections
+		err = ErrStoreEmpty
 	}
 	if err != nil {
 		_ = db.Close()
@@ -402,23 +414,26 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 	return cont, nil
 }
 
-// isDamaged reports whether err proves that a store can't be used. Any other
-// error can be temporary, for example when the ctx was cancelled.
-func isDamaged(err error) bool {
+// IsDamaged reports whether err proves that a store with data can't be used,
+// whether the open could move it to the quarantine or not. Any other error can be
+// temporary, for example when the ctx was cancelled.
+func IsDamaged(err error) bool {
 	switch sqlite.ErrCode(err).ToPrimary() {
 	case sqlite.ResultCorrupt, sqlite.ResultNotADB:
 		return true
 	}
-	return errors.Is(err, errNoCollections)
+	return errors.Is(err, ErrStoreDamaged)
 }
 
 // dropIfDamaged moves a damaged store to the quarantine and returns
-// ErrSpaceStorageMissing: node sync then pulls the space from another owner, or
-// a client pushes it. The index goes first, because with it the node would still
-// look in sync. If that fails, the store stays and the next open tries again.
-// Any other cause is returned as it is.
+// ErrStoreDamaged, or just ErrSpaceStorageMissing if the store held no data: node
+// sync then pulls the space from another owner, or a client pushes it. The index
+// goes first, because with it the node would still look in sync. If that fails,
+// the store stays and the next open tries again. Any other cause is returned as
+// it is.
 func (s *storageService) dropIfDamaged(ctx context.Context, id string, cause error) error {
-	if !isDamaged(cause) {
+	isEmpty := errors.Is(cause, ErrStoreEmpty)
+	if !isEmpty && !IsDamaged(cause) {
 		return cause
 	}
 	if err := s.indexStorage.Unindex(ctx, id); err != nil {
@@ -432,7 +447,29 @@ func (s *storageService) dropIfDamaged(ctx context.Context, id string, cause err
 		return fmt.Errorf("%w; can't quarantine the damaged store: %w", cause, err)
 	}
 	log.Error("damaged space store quarantined", zap.String("spaceId", id), zap.String("path", quarantinePath), zap.Error(cause))
-	return spacestorage.ErrSpaceStorageMissing
+	if isEmpty {
+		return spacestorage.ErrSpaceStorageMissing
+	}
+	return ErrStoreDamaged
+}
+
+// isEmptyStore reports whether the db was read and holds no table but any-store's
+// own: any-store makes them before it adds the first collection, so a power loss
+// can leave them alone. It doesn't change a store that has data: a read-only
+// close leaves the log there.
+func isEmptyStore(dbPath string) (empty bool, err error) {
+	conn, err := sqlite.OpenConn(dbPath, sqlite.OpenReadOnly)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	stmt, _, err := conn.PrepareTransient("SELECT count(*) FROM sqlite_master WHERE tbl_name NOT IN ('_system_collections', '_system_indexes')")
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Finalize()
+	others, err := sqlitex.ResultInt(stmt)
+	return err == nil && others == 0, err
 }
 
 func (s *storageService) get(ctx context.Context, id string) (container *storageContainer, err error) {
@@ -757,6 +794,10 @@ func (s *storageService) AllSpaceIds() (ids []string, err error) {
 
 func (s *storageService) StoreDir(spaceId string) (path string) {
 	return filepath.Join(s.rootPath, spaceId)
+}
+
+func (s *storageService) dbPath(spaceId string) string {
+	return filepath.Join(s.StoreDir(spaceId), "store.db")
 }
 
 func (s *storageService) OnWriteHash(onWrite func(ctx context.Context, spaceId string, hash string)) {

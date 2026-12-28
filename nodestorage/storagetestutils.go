@@ -3,6 +3,8 @@ package nodestorage
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
@@ -65,6 +67,37 @@ func GenStorage(t *testing.T, ss NodeStorage, treeLen, changeLen int) spacestora
 	require.NoError(t, err)
 	CreateTreeStorage(t, store, treeLen, changeLen)
 	return store
+}
+
+// CreateIndexedStorage creates a store and puts its hash into the index and the heads.
+func CreateIndexedStorage(t *testing.T, ss NodeStorage, payload spacestorage.SpaceStorageCreatePayload, hash string) (spaceId string) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := ss.CreateSpaceStorage(ctx, payload)
+	require.NoError(t, err)
+	// a background update of the index could come after what the test does next
+	store.StateStorage().SetObserver(nil)
+	require.NoError(t, store.StateStorage().SetHash(ctx, hash))
+	require.NoError(t, ss.IndexSpace(ctx, store.Id(), true))
+	require.NoError(t, store.Close(ctx))
+	return store.Id()
+}
+
+// CutPower closes a store that was never checkpointed and puts back what a
+// power loss leaves of it: store.db with only its first page. It returns the
+// lost log.
+func CutPower(t *testing.T, ss NodeStorage, spaceId string) (log []byte) {
+	t.Helper()
+	dbPath := filepath.Join(ss.StoreDir(spaceId), "store.db")
+	page, err := os.ReadFile(dbPath)
+	require.NoError(t, err)
+	require.Len(t, page, 4096, "the store is checkpointed already")
+	log, err = os.ReadFile(dbPath + "-wal")
+	require.NoError(t, err)
+	require.NoError(t, ss.ForceRemove(spaceId))
+	require.NoFileExists(t, dbPath+"-wal")
+	require.NoError(t, os.WriteFile(dbPath, page, 0o644))
+	return log
 }
 
 func NewStorageCreatePayload(t *testing.T) spacestorage.SpaceStorageCreatePayload {
