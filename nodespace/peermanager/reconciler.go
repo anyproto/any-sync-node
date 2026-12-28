@@ -54,24 +54,6 @@ const (
 // reconcilerLog has a name of its own, because log has a line for every message that is sent
 var reconcilerLog = logger.NewNamed(CName + ".reconciler")
 
-// reconciler compares changed spaces with their other owners and syncs the copies that differ.
-// A broadcast can be dropped by any full queue on its way, mostly without an error for the sender,
-// and an idle space is closed before its next head sync.
-type reconciler struct {
-	nodeConf nodeconf.Service
-	pool     pool.Pool
-	nodeHead nodehead.NodeHead
-	spaces   nodespace.Service
-	loads    *rate.Limiter
-
-	mu    sync.Mutex
-	peers map[string]*peerMarks
-
-	loop periodicsync.PeriodicSync
-	wg   sync.WaitGroup
-	stat reconcilerStat
-}
-
 // peerMarks holds the spaces to compare with one peer
 type peerMarks struct {
 	marks map[string]mark
@@ -131,6 +113,24 @@ type heads struct {
 
 // noCopy is the head of a peer that has no such space. It is no hash, not even that of an empty space.
 const noCopy = "none"
+
+// reconciler compares changed spaces with their other owners and syncs the copies that differ.
+// A broadcast can be dropped by any full queue on its way, mostly without an error for the sender,
+// and an idle space is closed before its next head sync.
+type reconciler struct {
+	nodeConf nodeconf.Service
+	pool     pool.Pool
+	nodeHead nodehead.NodeHead
+	spaces   nodespace.Service
+	loads    *rate.Limiter
+
+	mu    sync.Mutex
+	peers map[string]*peerMarks
+
+	loop periodicsync.PeriodicSync
+	wg   sync.WaitGroup
+	stat reconcilerStat
+}
 
 func newReconciler(a *app.App) *reconciler {
 	r := &reconciler{
