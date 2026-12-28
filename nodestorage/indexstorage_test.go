@@ -249,34 +249,6 @@ func TestIndexStorage_Unindex(t *testing.T) {
 	require.NoError(t, fx.DeleteSpaceEntry(ctx, "space1"))
 }
 
-func TestIndexStorage_SwapSpaceStatus(t *testing.T) {
-	fx, err := createTestIndexStorage(ctx, t.TempDir())
-	require.NoError(t, err)
-	defer fx.Close()
-	requireStatus := func(want SpaceStatus) {
-		t.Helper()
-		entry, err := fx.SpaceStatusEntry(ctx, "space1")
-		require.NoError(t, err)
-		require.Equal(t, want, entry.Status)
-		require.Equal(t, "hash", entry.NewHash)
-	}
-
-	require.NoError(t, fx.UpdateHash(ctx, SpaceUpdate{SpaceId: "space1", NewHash: "hash"}))
-	require.NoError(t, fx.SwapSpaceStatus(ctx, "space1", SpaceStatusOk, SpaceStatusError))
-	requireStatus(SpaceStatusError)
-	require.NoError(t, fx.SwapSpaceStatus(ctx, "space1", SpaceStatusError, SpaceStatusOk))
-	requireStatus(SpaceStatusOk)
-	// a damaged store is unindexed when it is opened
-	require.NoError(t, fx.Unindex(ctx, "space1"))
-	require.NoError(t, fx.SwapSpaceStatus(ctx, "space1", SpaceStatusOk, SpaceStatusError))
-	requireStatus(SpaceStatusError)
-
-	require.NoError(t, fx.SetSpaceStatus(ctx, "space1", SpaceStatusRemovePrepare, ""))
-	require.Error(t, fx.SwapSpaceStatus(ctx, "space1", SpaceStatusOk, SpaceStatusError))
-	require.Error(t, fx.SwapSpaceStatus(ctx, "space1", SpaceStatusError, SpaceStatusOk))
-	requireStatus(SpaceStatusRemovePrepare)
-}
-
 func createTestIndexStorage(ctx context.Context, tempDir string) (IndexStorage, error) {
 	dbPath := filepath.Join(tempDir, "test_index")
 	err := os.MkdirAll(dbPath, 0755)
@@ -306,13 +278,26 @@ func TestIndexStorage_ReplaceStatus(t *testing.T) {
 			require.Equal(t, want, status)
 		}
 	}
-	// no entry counts as Ok
-	ok, err := index.ReplaceStatus(ctx, "unknown", SpaceStatusMoved, SpaceStatusOk)
-	require.NoError(t, err)
-	require.True(t, ok)
+	// neither an entry without a status nor a missing one counts as Ok
+	require.NoError(t, index.UpdateHash(ctx, SpaceUpdate{SpaceId: "unindexed", NewHash: "hash"}))
+	require.NoError(t, index.Unindex(ctx, "unindexed"))
+	for _, spaceId := range []string{"unindexed", "unknown"} {
+		_, before := index.SpaceStatusEntry(ctx, spaceId)
+		ok, err := index.ReplaceStatus(ctx, spaceId, SpaceStatusMoved, SpaceStatusOk)
+		require.NoError(t, err)
+		require.False(t, ok)
+		_, after := index.SpaceStatusEntry(ctx, spaceId)
+		require.Equal(t, before, after, "no entry is added")
+		ok, err = index.ReplaceStatus(ctx, spaceId, SpaceStatusMoved, SpaceStatusOk, SpaceStatusUnindexed)
+		require.NoError(t, err)
+		require.True(t, ok)
+		status, err := index.SpaceStatus(ctx, spaceId)
+		require.NoError(t, err)
+		require.Equal(t, SpaceStatusMoved, status)
+	}
 	// one of several
 	require.NoError(t, index.SetSpaceStatus(ctx, "failed", SpaceStatusError, ""))
-	ok, err = index.ReplaceStatus(ctx, "failed", SpaceStatusMoved, SpaceStatusOk, SpaceStatusError)
+	ok, err := index.ReplaceStatus(ctx, "failed", SpaceStatusMoved, SpaceStatusOk, SpaceStatusError)
 	require.NoError(t, err)
 	require.True(t, ok)
 	status, err := index.SpaceStatus(ctx, "failed")

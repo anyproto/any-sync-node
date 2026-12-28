@@ -320,14 +320,10 @@ func (r *resharder) drainSpace(spaceId string) (ok bool, err error) {
 	eager := false
 	if status == nodestorage.SpaceStatusOk {
 		if !r.storage.SpaceExists(spaceId) {
-			// a damaged db can go to the quarantine at any time, and the archiver
-			// then sets Error. That is no hand-off: with Moved the sweeper would
-			// remove the archive object
-			cur, cErr := index.SpaceStatusEntry(ctx, spaceId)
-			if cErr != nil || cur.Unindexed || cur.Status != nodestorage.SpaceStatusOk {
-				return cErr == nil, cErr
-			}
-			// index entry without local data: nothing to hand off
+			// index entry without local data: nothing to hand off. A space that was
+			// archived, deleted or quarantined since the entry was read keeps its
+			// status, and the next cycle decides: with Moved the sweeper would remove
+			// the archive object
 			return index.ReplaceStatus(ctx, spaceId, nodestorage.SpaceStatusMoved, nodestorage.SpaceStatusOk)
 		}
 		if newHash, compressedSize, uncompressedSize, err = r.archive.ForceArchive(ctx, spaceId); err != nil {
@@ -432,9 +428,10 @@ func (r *resharder) deleteLocal(ctx context.Context, spaceId string, entry nodes
 	}
 	// a status that the deletion log wrote meanwhile stays: a deleted space that is
 	// marked Moved could be adopted again. Error comes from an archiver that found
-	// no store anymore.
+	// no store anymore. A space without a status would be fetched again.
 	if _, err = r.storage.IndexStorage().ReplaceStatus(context.WithoutCancel(ctx), spaceId, nodestorage.SpaceStatusMoved,
-		nodestorage.SpaceStatusOk, nodestorage.SpaceStatusArchived, nodestorage.SpaceStatusError); err != nil {
+		nodestorage.SpaceStatusOk, nodestorage.SpaceStatusArchived, nodestorage.SpaceStatusError,
+		nodestorage.SpaceStatusUnindexed); err != nil {
 		return
 	}
 	log.Info("space handed off and deleted locally", zap.String("spaceId", spaceId))

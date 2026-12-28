@@ -710,8 +710,9 @@ func (s *storageService) DeleteSpaceStorage(ctx context.Context, spaceId string,
 		ctx := context.WithoutCancel(ctx)
 		if status == SpaceStatusMoved {
 			// an archiver, a restore or the deletion log may have written another
-			// status just now: it stays
-			_, err = s.indexStorage.ReplaceStatus(ctx, spaceId, status, SpaceStatusOk)
+			// status just now: it stays. Without a status the space would read as Ok
+			// and be fetched again
+			_, err = s.indexStorage.ReplaceStatus(ctx, spaceId, status, SpaceStatusOk, SpaceStatusUnindexed)
 			return
 		}
 		err = s.indexStorage.SetSpaceStatus(ctx, spaceId, status, "")

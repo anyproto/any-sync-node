@@ -583,20 +583,6 @@ func (mr *MockIndexStorageMockRecorder) SpaceStatusEntry(ctx, spaceId any) *gomo
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SpaceStatusEntry", reflect.TypeOf((*MockIndexStorage)(nil).SpaceStatusEntry), ctx, spaceId)
 }
 
-// SwapSpaceStatus mocks base method.
-func (m *MockIndexStorage) SwapSpaceStatus(ctx context.Context, spaceId string, from, to nodestorage.SpaceStatus) error {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SwapSpaceStatus", ctx, spaceId, from, to)
-	ret0, _ := ret[0].(error)
-	return ret0
-}
-
-// SwapSpaceStatus indicates an expected call of SwapSpaceStatus.
-func (mr *MockIndexStorageMockRecorder) SwapSpaceStatus(ctx, spaceId, from, to any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SwapSpaceStatus", reflect.TypeOf((*MockIndexStorage)(nil).SwapSpaceStatus), ctx, spaceId, from, to)
-}
-
 // Unindex mocks base method.
 func (m *MockIndexStorage) Unindex(ctx context.Context, spaceId string) error {
 	m.ctrl.T.Helper()

@@ -138,26 +138,13 @@ func TestResharder_DrainSpace(t *testing.T) {
 			})
 		require.NoError(t, fx.deleteLocal(stopCtx, spaceId, archivedEntry()))
 	})
-	t.Run("no local data", func(t *testing.T) {
-		// not replaced: archived or deleted since the entry was read
-		for _, replaced := range []bool{true, false} {
-			fx := newFixture(t)
-			fx.nodeConf.EXPECT().IsResponsible(spaceId).Return(false)
-			fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(okEntry(), nil).Times(2)
-			fx.storage.EXPECT().SpaceExists(spaceId).Return(false)
-			fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved, nodestorage.SpaceStatusOk).Return(replaced, nil)
-			ok, err := fx.drainSpace(spaceId)
-			require.NoError(t, err)
-			assert.Equal(t, replaced, ok)
-		}
-	})
 	t.Run("archived without an object, deleted meanwhile", func(t *testing.T) {
 		fx := newFixture(t)
 		fx.nodeConf.EXPECT().IsResponsible(spaceId).Return(false)
 		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(archivedEntry(), nil)
 		fx.archiveStore.EXPECT().Exists(gomock.Any(), spaceId).Return(false, nil)
 		fx.storage.EXPECT().SpaceExists(spaceId).Return(true)
-		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusOk, nodestorage.SpaceStatusArchived).Return(false, nil)
+		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusOk, []nodestorage.SpaceStatus{nodestorage.SpaceStatusArchived}).Return(false, nil)
 		ok, err := fx.drainSpace(spaceId)
 		require.NoError(t, err)
 		assert.False(t, ok)
@@ -217,38 +204,6 @@ func TestResharder_DrainSpace(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, ok)
 	})
-	t.Run("entry without a db: marked as moved", func(t *testing.T) {
-		fx := newFixture(t)
-		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{NewHash: "hash"}, nil).Times(2)
-		fx.nodeConf.EXPECT().IsResponsible(spaceId).Return(false)
-		fx.storage.EXPECT().SpaceExists(spaceId).Return(false)
-		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved, nodestorage.SpaceStatusOk).Return(true, nil)
-
-		ok, err := fx.drainSpace(spaceId)
-		require.NoError(t, err)
-		assert.True(t, ok)
-	})
-	t.Run("changed meanwhile: not marked as moved", func(t *testing.T) {
-		for name, cur := range map[string]nodestorage.SpaceStatusEntry{
-			"quarantined":                 {Unindexed: true},
-			"quarantined by the archiver": {Status: nodestorage.SpaceStatusError, NewHash: "hash"},
-			"deleted":                     {Status: nodestorage.SpaceStatusRemovePrepare, NewHash: "hash"},
-		} {
-			t.Run(name, func(t *testing.T) {
-				fx := newFixture(t)
-				gomock.InOrder(
-					fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{NewHash: "hash"}, nil),
-					fx.storage.EXPECT().SpaceExists(spaceId).Return(false),
-					fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(cur, nil),
-				)
-				fx.nodeConf.EXPECT().IsResponsible(spaceId).Return(false)
-
-				ok, err := fx.drainSpace(spaceId)
-				require.NoError(t, err)
-				assert.True(t, ok)
-			})
-		}
-	})
 	t.Run("statuses out of scope are skipped", func(t *testing.T) {
 		fx := newFixture(t)
 		e := okEntry()
@@ -258,6 +213,84 @@ func TestResharder_DrainSpace(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, ok)
 	})
+}
+
+// The index is real: a mock doesn't notice an additional status in ReplaceStatus.
+func TestResharder_DrainSpace_NoLocalData(t *testing.T) {
+	setStatus := func(status nodestorage.SpaceStatus) func(nodestorage.IndexStorage) error {
+		return func(index nodestorage.IndexStorage) error { return index.SetSpaceStatus(ctx, spaceId, status, "") }
+	}
+	for name, tc := range map[string]struct {
+		// meanwhile happens after the drain read the entry
+		meanwhile func(nodestorage.IndexStorage) error
+		want      nodestorage.SpaceStatusEntry
+	}{
+		"nothing to hand off": {want: nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusMoved}},
+		// with Moved the sweeper would remove the archive object
+		"quarantined": {
+			meanwhile: func(index nodestorage.IndexStorage) error { return index.Unindex(ctx, spaceId) },
+			want:      nodestorage.SpaceStatusEntry{Unindexed: true},
+		},
+		"archived":                    {setStatus(nodestorage.SpaceStatusArchived), nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusArchived}},
+		"quarantined by the archiver": {setStatus(nodestorage.SpaceStatusError), nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusError}},
+		"deleted":                     {setStatus(nodestorage.SpaceStatusRemovePrepare), nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusRemovePrepare}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			index, err := nodestorage.OpenIndexStorage(ctx, t.TempDir())
+			require.NoError(t, err)
+			defer index.Close()
+			require.NoError(t, index.UpdateHash(ctx, nodestorage.SpaceUpdate{SpaceId: spaceId, NewHash: "hash"}))
+
+			fx := newFixture(t)
+			storage := mock_nodestorage.NewMockNodeStorage(gomock.NewController(t))
+			fx.resharder.storage = storage
+			storage.EXPECT().IndexStorage().Return(index).AnyTimes()
+			fx.nodeConf.EXPECT().IsResponsible(spaceId).Return(false)
+			storage.EXPECT().SpaceExists(spaceId).DoAndReturn(func(string) bool {
+				if tc.meanwhile != nil {
+					require.NoError(t, tc.meanwhile(index))
+				}
+				return false
+			})
+
+			ok, err := fx.drainSpace(spaceId)
+			require.NoError(t, err)
+			// otherwise the next cycle decides
+			assert.Equal(t, tc.meanwhile == nil, ok)
+			entry, err := index.SpaceStatusEntry(ctx, spaceId)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want.Status, entry.Status)
+			assert.Equal(t, tc.want.Unindexed, entry.Unindexed)
+		})
+	}
+}
+
+// The status is written while the drain deletes the archive object.
+func TestResharder_DeleteLocal_StatusMeanwhile(t *testing.T) {
+	for status, want := range map[nodestorage.SpaceStatus]nodestorage.SpaceStatus{
+		nodestorage.SpaceStatusArchived: nodestorage.SpaceStatusMoved,
+		nodestorage.SpaceStatusError:    nodestorage.SpaceStatusMoved,
+		// a deleted space that is marked Moved could be adopted again
+		nodestorage.SpaceStatusRemove:        nodestorage.SpaceStatusRemove,
+		nodestorage.SpaceStatusRemovePrepare: nodestorage.SpaceStatusRemovePrepare,
+	} {
+		index, err := nodestorage.OpenIndexStorage(ctx, t.TempDir())
+		require.NoError(t, err)
+		fx := newFixture(t)
+		storage := mock_nodestorage.NewMockNodeStorage(gomock.NewController(t))
+		fx.resharder.storage = storage
+		storage.EXPECT().IndexStorage().Return(index).AnyTimes()
+		storage.EXPECT().DeleteSpaceStorage(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved).Return(false, nil)
+		fx.archiveStore.EXPECT().Delete(gomock.Any(), spaceId).DoAndReturn(func(context.Context, string) error {
+			return index.SetSpaceStatus(ctx, spaceId, status, "")
+		})
+
+		require.NoError(t, fx.deleteLocal(ctx, spaceId, archivedEntry()))
+		got, err := index.SpaceStatus(ctx, spaceId)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+		require.NoError(t, index.Close())
+	}
 }
 
 func TestResharder_DrainCycle(t *testing.T) {
@@ -384,9 +417,7 @@ func (fx *fixture) expectDeleteLocal() {
 		fx.storage.EXPECT().DeleteSpaceStorage(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved).Return(true, nil),
 		fx.spaceService.EXPECT().EvictSpace(spaceId),
 		fx.archiveStore.EXPECT().Delete(gomock.Any(), spaceId).Return(nil),
-		// a deletion status isn't among the replaced ones
-		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved,
-			nodestorage.SpaceStatusOk, nodestorage.SpaceStatusArchived, nodestorage.SpaceStatusError).Return(true, nil),
+		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusMoved, []nodestorage.SpaceStatus{nodestorage.SpaceStatusOk, nodestorage.SpaceStatusArchived, nodestorage.SpaceStatusError, nodestorage.SpaceStatusUnindexed}).Return(true, nil),
 	)
 }
 

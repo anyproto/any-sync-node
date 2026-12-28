@@ -164,8 +164,12 @@ func (r *repairer) repairSpace(spaceId string) (err error) {
 	// the space must be openable for validation, and Error status blocks
 	// opening; on any failure below the status flips back to Error. A deletion
 	// that comes in before or during the repair keeps its status
-	if err = index.SwapSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusError, nodestorage.SpaceStatusOk); err != nil {
+	replaced, err := index.ReplaceStatus(ctx, spaceId, nodestorage.SpaceStatusOk, nodestorage.SpaceStatusError)
+	if err != nil {
 		return
+	}
+	if !replaced {
+		return errStatusChanged
 	}
 	defer func() {
 		if err != nil {
@@ -173,7 +177,13 @@ func (r *repairer) repairSpace(spaceId string) (err error) {
 			// pick up a space that stays Ok
 			restoreCtx, restoreCancel := context.WithTimeout(context.WithoutCancel(ctx), restoreStatusTimeout)
 			defer restoreCancel()
-			if sErr := index.SwapSpaceStatus(restoreCtx, spaceId, nodestorage.SpaceStatusOk, nodestorage.SpaceStatusError); sErr != nil {
+			// a damaged store loses its status when it is opened
+			restored, sErr := index.ReplaceStatus(restoreCtx, spaceId, nodestorage.SpaceStatusError,
+				nodestorage.SpaceStatusOk, nodestorage.SpaceStatusUnindexed)
+			if sErr == nil && !restored {
+				sErr = errStatusChanged
+			}
+			if sErr != nil {
 				log.Error("can't restore error status", zap.String("spaceId", spaceId), zap.Error(sErr))
 			}
 		}
