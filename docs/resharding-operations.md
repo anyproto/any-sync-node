@@ -219,11 +219,16 @@ a space, so node sync would see no difference. At start, before it serves
 requests, the node looks for these dbs and quarantines them as above. It checks
 only the spaces that were last used up to 15 minutes before the latest use in the
 index, at most 50,000 of them, and only dbs of up to 64 KB, not counting the WAL.
-It logs `looked for empty stores` with the counts. A db that this search misses is
-found when it is opened. The search also drops the index status of such a space
-whose `store.db` is gone. If its directory is gone too, only the `dropped` count
-shows it. The drain then doesn't mark the space `Moved`, and an archive object of
-it stays.
+If the clock once ran ahead, a last use in the future can hide the other spaces
+from it. It logs `looked for empty stores` with the counts. A db that this search
+misses is found when it is opened.
+
+The search also drops the index status of such a space whose `store.db` is gone.
+If its directory is gone too, only the `dropped` count shows it. The drain then
+doesn't mark the space `Moved`, and an archive object of it stays. If the search
+misses a space without `store.db`, an open doesn't clear its hash: the node goes on
+looking in sync until a client pushes the space or, with archiving enabled, the
+archiver sets `Error` and the repairer pulls it.
 
 Metrics: `node_repairer_errored` (responsible Error spaces left after the
 last cycle — the alerting signal), `repaired`, `repaired_in_place`,
