@@ -2,6 +2,7 @@ package resharder
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/treemanager"
 	commonpeermanager "github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/consensus/consensusclient"
 	"github.com/anyproto/any-sync/consensus/consensusclient/mock_consensusclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
@@ -25,6 +27,7 @@ import (
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
+	"github.com/anyproto/any-sync/net/rpc/server"
 	"github.com/anyproto/any-sync/net/streampool"
 	"github.com/anyproto/any-sync/node/nodeclient"
 	"github.com/anyproto/any-sync/testutil/accounttest"
@@ -57,6 +60,8 @@ func TestScenario_LoadedSpace(t *testing.T) {
 		net.setTreeNodes(1, "A", "B", "C")
 		space := node.createSpace(t)
 		hash := node.writeSpace(t, space)
+		stream := node.openPeerStream(t)
+		stream.requireOpenAfterUpdate(t, space)
 
 		// A leaves: the space is handed off while it is loaded
 		net.setTreeNodes(2, "B", "C", "D")
@@ -64,6 +69,8 @@ func TestScenario_LoadedSpace(t *testing.T) {
 		node.requireStatus(t, space.id, nodestorage.SpaceStatusMoved)
 		assert.False(t, node.storage.SpaceExists(space.id))
 		node.requireEvicted(t)
+		// peers send to a former owner until they have the new configuration
+		stream.requireOpenAfterUpdate(t, space)
 
 		// the owners restore the space, so D hands back a live one
 		net.requireRestored(t, space.id, hash, "B", "C", "D")
@@ -82,6 +89,10 @@ func TestScenario_LoadedSpace(t *testing.T) {
 		node.requireEvicted(t)
 		// the new owners have the new change
 		net.requireRestored(t, space.id, hash, "E", "F", "G")
+
+		// the network deletes the space that A gave up
+		node.deleteSpace(t, space)
+		stream.requireOpenAfterUpdate(t, space)
 	})
 	t.Run("deleted through the deletion log", func(t *testing.T) {
 		net := newScenarioNet(t, "B", "C")
@@ -89,17 +100,13 @@ func TestScenario_LoadedSpace(t *testing.T) {
 		net.setTreeNodes(1, "A", "B", "C")
 		space := node.createSpace(t)
 		node.writeSpace(t, space)
+		stream := node.openPeerStream(t)
 		rounds := node.peers.rounds.Load()
 		require.Eventually(t, func() bool {
 			return node.peers.rounds.Load() >= rounds+2
 		}, time.Second*10, time.Millisecond*10, "a loaded space syncs with the other owners")
 
-		node.deletionLog <- []*coordinatorproto.DeletionLogRecord{
-			{Id: "1", SpaceId: space.id, Status: coordinatorproto.DeletionLogRecordStatus_RemovePrepare},
-			{Id: "2", SpaceId: space.id, Status: coordinatorproto.DeletionLogRecordStatus_Remove},
-		}
-		close(node.syncDone)
-		node.requireStatus(t, space.id, nodestorage.SpaceStatusRemove)
+		node.deleteSpace(t, space)
 		assert.False(t, node.storage.SpaceExists(space.id))
 		node.requireEvicted(t)
 		rounds = node.peers.rounds.Load()
@@ -107,6 +114,7 @@ func TestScenario_LoadedSpace(t *testing.T) {
 			"a deleted space must not be synced")
 		_, err := node.spaces.GetSpace(ctx, space.id)
 		require.Error(t, err)
+		stream.requireOpenAfterUpdate(t, space)
 	})
 }
 
@@ -261,6 +269,35 @@ func (n *loadedNode) writeSpace(t *testing.T, space loadedSpace) (hash string) {
 	return
 }
 
+// deleteSpace deletes the space through the deletion log. It works once per node.
+func (n *loadedNode) deleteSpace(t *testing.T, space loadedSpace) {
+	n.deletionLog <- []*coordinatorproto.DeletionLogRecord{
+		{Id: "1", SpaceId: space.id, Status: coordinatorproto.DeletionLogRecordStatus_RemovePrepare},
+		{Id: "2", SpaceId: space.id, Status: coordinatorproto.DeletionLogRecordStatus_Remove},
+	}
+	close(n.syncDone)
+	n.requireStatus(t, space.id, nodestorage.SpaceStatusRemove)
+}
+
+// openPeerStream opens the stream that a peer uses for all its spaces.
+func (n *loadedNode) openPeerStream(t *testing.T) (res *peerStream) {
+	p, err := n.a.MustComponent(server.CName).(*rpctest.TestServer).Dial("client")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = p.Close() })
+	conn, err := p.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	stream, err := spacesyncproto.NewDRPCSpaceSyncClient(conn).ObjectSyncStream(ctx)
+	require.NoError(t, err)
+	go func() {
+		for {
+			if _, err := stream.Recv(); err != nil {
+				return
+			}
+		}
+	}()
+	return &peerStream{DRPCSpaceSync_ObjectSyncStreamClient: stream, pool: n.a.MustComponent(streampool.CName).(streampool.StreamPool)}
+}
+
 func (n *loadedNode) requireEvicted(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return n.spaces.Cache().Len() == 0
@@ -293,6 +330,25 @@ func (n *testNode) requireStatus(t *testing.T, spaceId string, want nodestorage.
 		assert.NoError(c, err)
 		assert.Equal(c, want, got, "index status")
 	}, time.Second*5, time.Millisecond*10)
+}
+
+type peerStream struct {
+	spacesyncproto.DRPCSpaceSync_ObjectSyncStreamClient
+	pool    streampool.StreamPool
+	updates int
+}
+
+// requireOpenAfterUpdate sends an update for the space, and then a subscription
+// that the node only sees if it still reads the stream.
+func (s *peerStream) requireOpenAfterUpdate(t *testing.T, space loadedSpace) {
+	s.updates++
+	other := fmt.Sprintf("other.space%d", s.updates)
+	subscription, err := (&spacesyncproto.SpaceSubscription{SpaceIds: []string{other}}).MarshalVT()
+	require.NoError(t, err)
+	require.NoError(t, s.Send(&spacesyncproto.ObjectSyncMessage{SpaceId: space.id, ObjectId: space.treeId}))
+	require.NoError(t, s.Send(&spacesyncproto.ObjectSyncMessage{Payload: subscription}))
+	require.Eventually(t, func() bool { return len(s.pool.Streams(other)) == 1 }, time.Second*10, time.Millisecond*10,
+		"an update of one space closed the stream for all")
 }
 
 // countedPeers counts the requests for the peers of a space: a head sync round
