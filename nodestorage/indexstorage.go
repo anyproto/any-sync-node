@@ -89,6 +89,7 @@ type IndexStorage interface {
 	DeletionLogId(ctx context.Context) (id string, err error)
 	SetDeletionLogId(ctx context.Context, id string) (err error)
 	FindOldestInactiveSpace(ctx context.Context, olderThan time.Duration, skip int) (spaceId string, err error)
+	RecentSpaces(ctx context.Context, window time.Duration, limit uint) (spaceIds []string, err error)
 
 	UpdateLastAccess(ctx context.Context, spaceId string) (err error)
 	Close() (err error)
@@ -446,6 +447,44 @@ func (d *indexStorage) FindOldestInactiveSpace(ctx context.Context, olderThan ti
 	spaceId = doc.Value().GetString("id")
 
 	return spaceId, nil
+}
+
+// RecentSpaces returns the spaces with the status Ok that were used within window
+// of the latest use in the index, the latest first and at most limit. At start
+// that is shortly before the node stopped. It reads only the entries of these
+// spaces.
+func (d *indexStorage) RecentSpaces(ctx context.Context, window time.Duration, limit uint) (spaceIds []string, err error) {
+	iter, err := d.latestSpaces(limit).Iter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	var cutoff int
+	for iter.Next() {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		doc, err := iter.Doc()
+		if err != nil {
+			return nil, err
+		}
+		lastAccess := doc.Value().GetInt(lastAccessKey)
+		if len(spaceIds) == 0 {
+			cutoff = lastAccess - int(window.Seconds())
+		}
+		if lastAccess < cutoff {
+			break
+		}
+		spaceIds = append(spaceIds, doc.Value().GetString("id"))
+	}
+	return spaceIds, iter.Err()
+}
+
+func (d *indexStorage) latestSpaces(limit uint) anystore.Query {
+	return d.spaceColl.Find(query.Key{
+		Path:   []string{statusKey},
+		Filter: query.NewComp(query.CompOpEq, int(SpaceStatusOk)),
+	}).Sort("-" + lastAccessKey).Limit(limit)
 }
 
 func (d *indexStorage) Close() (err error) {

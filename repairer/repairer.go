@@ -161,6 +161,9 @@ func (r *repairer) repairSpace(spaceId string) (err error) {
 	if err != nil {
 		return
 	}
+	// looked up before the status changes: from then on any open can take a damaged
+	// store away
+	exists := r.storage.SpaceExists(spaceId)
 	// the space must be openable for validation, and Error status blocks
 	// opening; on any failure below the status flips back to Error. A deletion
 	// that comes in before or during the repair keeps its status
@@ -171,15 +174,14 @@ func (r *repairer) repairSpace(spaceId string) (err error) {
 	if !replaced {
 		return errStatusChanged
 	}
+	restoreFrom := []nodestorage.SpaceStatus{nodestorage.SpaceStatusOk}
 	defer func() {
 		if err != nil {
 			// a repair that is cancelled needs the write too: no later cycle would
 			// pick up a space that stays Ok
 			restoreCtx, restoreCancel := context.WithTimeout(context.WithoutCancel(ctx), restoreStatusTimeout)
 			defer restoreCancel()
-			// a damaged store loses its status when it is opened
-			restored, sErr := index.ReplaceStatus(restoreCtx, spaceId, nodestorage.SpaceStatusError,
-				nodestorage.SpaceStatusOk, nodestorage.SpaceStatusUnindexed)
+			restored, sErr := index.ReplaceStatus(restoreCtx, spaceId, nodestorage.SpaceStatusError, restoreFrom...)
 			if sErr == nil && !restored {
 				sErr = errStatusChanged
 			}
@@ -189,7 +191,7 @@ func (r *repairer) repairSpace(spaceId string) (err error) {
 		}
 	}()
 
-	if r.storage.SpaceExists(spaceId) {
+	if exists {
 		// the error may have been transient (e.g. a failed archive upload):
 		// if the db opens and indexes fine, the space is healthy in place
 		ipErr := r.storage.IndexSpace(ctx, spaceId, true)
@@ -198,8 +200,21 @@ func (r *repairer) repairSpace(spaceId string) (err error) {
 			r.stat.repairedInPlace.Add(1)
 			return nil
 		}
-		if ctx.Err() != nil {
-			// cancelled: that says nothing about the db
+		if nodestorage.IsDamaged(ipErr) {
+			// the open has removed the status. After any other error, a space without a
+			// status stays missing: the store held no data
+			restoreFrom = append(restoreFrom, nodestorage.SpaceStatusUnindexed)
+		} else if errors.Is(ipErr, spacestorage.ErrSpaceStorageMissing) {
+			// the store held no data, or another open took it away. A missing space
+			// comes back with node sync or with a client's push, which Error would
+			// refuse, so this comes before the cancellation
+			log.Info("repair: the space is missing now", zap.String("spaceId", spaceId))
+			return nil
+		}
+		if ctx.Err() != nil || errors.Is(ipErr, coldsync.ErrSpaceExistsLocally) || errors.Is(ipErr, nodestorage.ErrStoreEmpty) {
+			// cancelled, or a node sync looked at the space at the same time: that says
+			// nothing about the db. Or an empty store that couldn't be moved: a new copy
+			// may have replaced it by now, and any later open tries again
 			return ipErr
 		}
 		if errors.Is(ipErr, nodestorage.ErrStatusDeleted) || errors.Is(ipErr, nodestorage.ErrStatusRefused) {
@@ -213,7 +228,7 @@ func (r *repairer) repairSpace(spaceId string) (err error) {
 		}
 		// genuinely broken: park the data for the operator and pull a fresh copy.
 		// A damaged db is in quarantine already since it was opened
-		if !errors.Is(ipErr, spacestorage.ErrSpaceStorageMissing) {
+		if !errors.Is(ipErr, nodestorage.ErrStoreDamaged) {
 			quarantinePath, qErr := r.storage.QuarantineSpace(ctx, spaceId)
 			if qErr != nil {
 				return qErr

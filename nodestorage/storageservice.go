@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	anystore "github.com/anyproto/any-store"
@@ -23,6 +24,7 @@ import (
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/util/slice"
 	"github.com/anyproto/go-sqlite"
+	"github.com/anyproto/go-sqlite/sqlitex"
 	"go.uber.org/zap"
 )
 
@@ -42,7 +44,29 @@ var (
 	// service pulls or creates a missing space
 	ErrStatusDeleted = errors.New("space is deleted or will be")
 
-	errNoCollections = errors.New("store has no collections")
+	// ErrStoreDamaged is ErrSpaceStorageMissing for a store that held data: the open
+	// that returns it has moved the store to the quarantine.
+	ErrStoreDamaged = fmt.Errorf("space store is damaged: %w", spacestorage.ErrSpaceStorageMissing)
+	// ErrStoreEmpty is returned for a fetched copy, and for a store that can't be taken
+	// away. Otherwise a space whose store held no data is just missing.
+	ErrStoreEmpty = errors.New("store has no collections")
+)
+
+const (
+	// maxEmptyStoreSize is above the size of a store without a space (20 KB) and
+	// below that of the smallest closed store with one (92 KB). A probe of a healthy
+	// store would leave a log and a -shm file there. With synchronous=off a larger
+	// store can lose its tables too: the next open finds it.
+	maxEmptyStoreSize = 64 << 10
+	// emptyStoreWindow and maxRecentSpaces limit the search at start. The data of a
+	// store is usually on the disk within 10 minutes after the last use in the
+	// index: the index notes a use every 5 minutes, the caches close the store a few
+	// minutes later, and the kernel writes it back within about 30 seconds. An open
+	// finds the empty stores that the search misses.
+	emptyStoreWindow = 15 * time.Minute
+	maxRecentSpaces  = 50_000
+	// emptyStoreWorkers is how many stores the search looks at at the same time.
+	emptyStoreWorkers = 16
 )
 
 func New() NodeStorage {
@@ -214,6 +238,10 @@ func (s *storageService) Run(ctx context.Context) (err error) {
 		log.Error("failed to open index storage", zap.Error(err))
 		return err
 	}
+	// before anything changes the times of the last use or reads the hashes
+	if err = s.dropEmptyStores(ctx); err != nil {
+		log.Error("failed to look for empty stores", zap.Error(err))
+	}
 	allIds, err := s.AllSpaceIds()
 	if err != nil {
 		log.Error("failed to get all space ids", zap.Error(err))
@@ -285,7 +313,7 @@ func (s *storageService) IndexStorage() IndexStorage {
 }
 
 func (s *storageService) openDb(ctx context.Context, id string) (db anystore.DB, err error) {
-	dbPath := filepath.Join(s.StoreDir(id), "store.db")
+	dbPath := s.dbPath(id)
 	if _, err := os.Stat(dbPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, spacestorage.ErrSpaceStorageMissing
@@ -298,11 +326,17 @@ func (s *storageService) openDb(ctx context.Context, id string) (db anystore.DB,
 // openNonEmptyDb opens the store of an existing space, which has collections.
 func (s *storageService) openNonEmptyDb(ctx context.Context, id string) (db anystore.DB, err error) {
 	if db, err = s.openDb(ctx, id); err != nil {
+		// a power loss can leave a new store with its first page only, which any-store refuses
+		if errors.Is(err, anystore.ErrIncompatibleVersion) {
+			if empty, _ := isEmptyStore(s.dbPath(id)); empty {
+				err = ErrStoreEmpty
+			}
+		}
 		return nil, err
 	}
 	collNames, err := db.GetCollectionNames(ctx)
 	if err == nil && len(collNames) == 0 {
-		err = errNoCollections
+		err = ErrStoreEmpty
 	}
 	if err != nil {
 		_ = db.Close()
@@ -402,23 +436,26 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 	return cont, nil
 }
 
-// isDamaged reports whether err proves that a store can't be used. Any other
-// error can be temporary, for example when the ctx was cancelled.
-func isDamaged(err error) bool {
+// IsDamaged reports whether err proves that a store with data can't be used,
+// whether the open could move it to the quarantine or not. Any other error can be
+// temporary, for example when the ctx was cancelled.
+func IsDamaged(err error) bool {
 	switch sqlite.ErrCode(err).ToPrimary() {
 	case sqlite.ResultCorrupt, sqlite.ResultNotADB:
 		return true
 	}
-	return errors.Is(err, errNoCollections)
+	return errors.Is(err, ErrStoreDamaged)
 }
 
 // dropIfDamaged moves a damaged store to the quarantine and returns
-// ErrSpaceStorageMissing: node sync then pulls the space from another owner, or
-// a client pushes it. The index goes first, because with it the node would still
-// look in sync. If that fails, the store stays and the next open tries again.
-// Any other cause is returned as it is.
+// ErrStoreDamaged, or just ErrSpaceStorageMissing if the store held no data: node
+// sync then pulls the space from another owner, or a client pushes it. The index
+// goes first, because with it the node would still look in sync. If that fails,
+// the store stays and the next open tries again. Any other cause is returned as
+// it is.
 func (s *storageService) dropIfDamaged(ctx context.Context, id string, cause error) error {
-	if !isDamaged(cause) {
+	isEmpty := errors.Is(cause, ErrStoreEmpty)
+	if !isEmpty && !IsDamaged(cause) {
 		return cause
 	}
 	if err := s.indexStorage.Unindex(ctx, id); err != nil {
@@ -432,7 +469,101 @@ func (s *storageService) dropIfDamaged(ctx context.Context, id string, cause err
 		return fmt.Errorf("%w; can't quarantine the damaged store: %w", cause, err)
 	}
 	log.Error("damaged space store quarantined", zap.String("spaceId", id), zap.String("path", quarantinePath), zap.Error(cause))
-	return spacestorage.ErrSpaceStorageMissing
+	if isEmpty {
+		return spacestorage.ErrSpaceStorageMissing
+	}
+	return ErrStoreDamaged
+}
+
+// isEmptyStore reports whether the db was read and holds no table but any-store's
+// own: any-store makes them before it adds the first collection, so a power loss
+// can leave them alone. It doesn't change a store that has data: a read-only
+// close leaves the log there.
+func isEmptyStore(dbPath string) (empty bool, err error) {
+	conn, err := sqlite.OpenConn(dbPath, sqlite.OpenReadOnly)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	// by default it would wait for a lock without a limit, and the start with it
+	conn.SetBusyTimeout(time.Second)
+	stmt, _, err := conn.PrepareTransient("SELECT count(*) FROM sqlite_master WHERE tbl_name NOT IN ('_system_collections', '_system_indexes')")
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Finalize()
+	others, err := sqlitex.ResultInt(stmt)
+	return err == nil && others == 0, err
+}
+
+// dropEmptyStores moves the stores that a power loss left without data to the
+// quarantine, so that the node doesn't vouch for them. It looks only at the spaces
+// that were in use shortly before the node stopped, because there can be millions
+// of others.
+func (s *storageService) dropEmptyStores(ctx context.Context) (err error) {
+	started := time.Now()
+	ids, err := s.indexStorage.RecentSpaces(ctx, emptyStoreWindow, maxRecentSpaces)
+	if err != nil {
+		return err
+	}
+	var (
+		wg              sync.WaitGroup
+		limiter         = make(chan struct{}, emptyStoreWorkers)
+		dropped, failed atomic.Uint32
+	)
+	for _, id := range ids {
+		if err = ctx.Err(); err != nil {
+			break
+		}
+		limiter <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-limiter }()
+			isDropped, dropErr := s.dropIfEmpty(ctx, id)
+			if isDropped {
+				dropped.Add(1)
+			}
+			// a failing disk can break all of them: one error is enough for the log
+			if dropErr != nil && failed.Add(1) == 1 {
+				log.Error("can't check if a store is empty", zap.String("spaceId", id), zap.Error(dropErr))
+			}
+		})
+	}
+	wg.Wait()
+	log.Info("looked for empty stores", zap.Int("recentSpaces", len(ids)), zap.Uint32("dropped", dropped.Load()),
+		zap.Uint32("failed", failed.Load()), zap.Duration("dur", time.Since(started)))
+	return err
+}
+
+// dropIfEmpty also drops a space whose store.db is gone. It doesn't open the store:
+// any-store waits for a lock without a limit, and the start with it. Nothing else
+// uses the store before Run ends. If a step fails, all stays as it was, and the
+// next start or open tries again.
+func (s *storageService) dropIfEmpty(ctx context.Context, id string) (dropped bool, err error) {
+	info, err := os.Stat(s.dbPath(id))
+	if err == nil {
+		if info.Size() > maxEmptyStoreSize {
+			return false, nil
+		}
+		if empty, err := isEmptyStore(s.dbPath(id)); err != nil || !empty {
+			return false, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	quarantinePath, moveErr := s.moveToQuarantine(id)
+	if moveErr != nil && !errors.Is(moveErr, os.ErrNotExist) {
+		return false, moveErr
+	}
+	if err = s.indexStorage.Unindex(ctx, id); err != nil {
+		if moveErr == nil {
+			err = errors.Join(err, os.Rename(quarantinePath, s.StoreDir(id)))
+		}
+		return false, err
+	}
+	if moveErr == nil {
+		log.Error("damaged space store quarantined", zap.String("spaceId", id), zap.String("path", quarantinePath), zap.Error(ErrStoreEmpty))
+	}
+	return true, nil
 }
 
 func (s *storageService) get(ctx context.Context, id string) (container *storageContainer, err error) {
@@ -757,6 +888,10 @@ func (s *storageService) AllSpaceIds() (ids []string, err error) {
 
 func (s *storageService) StoreDir(spaceId string) (path string) {
 	return filepath.Join(s.rootPath, spaceId)
+}
+
+func (s *storageService) dbPath(spaceId string) string {
+	return filepath.Join(s.StoreDir(spaceId), "store.db")
 }
 
 func (s *storageService) OnWriteHash(onWrite func(ctx context.Context, spaceId string, hash string)) {

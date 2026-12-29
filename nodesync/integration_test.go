@@ -95,6 +95,38 @@ func TestIntegration_DamagedStore(t *testing.T) {
 	}
 }
 
+// The hash of a store that lost its data equals the neighbour's. The start drops
+// both, so the first node sync gets the space again.
+func TestIntegration_emptyStore(t *testing.T) {
+	const hash = "aabb"
+	confServ := testnodeconf.GenNodeConfig(2)
+	lost, neighbour := newIntegrationNode(t, confServ, 0), newIntegrationNode(t, confServ, 1)
+	connect(t, lost, neighbour)
+	payload := nodestorage.NewStorageCreatePayload(t)
+	spaceId := payload.SpaceHeaderWithId.Id
+	neighbour.beforeStart(t, func(st nodestorage.NodeStorage) {
+		nodestorage.CreateIndexedStorage(t, st, payload, hash)
+	})
+	lost.beforeStart(t, func(st nodestorage.NodeStorage) {
+		nodestorage.CreateIndexedStorage(t, st, payload, hash)
+		nodestorage.CutPower(t, st, spaceId)
+	})
+	neighbour.start(t)
+	t.Cleanup(func() { require.NoError(t, neighbour.app.Close(ctx)) })
+	lost.start(t)
+	t.Cleanup(func() { require.NoError(t, lost.app.Close(ctx)) })
+
+	store, err := lost.storage.WaitSpaceStorage(ctx, spaceId)
+	require.NoError(t, err)
+	state, err := store.StateStorage().GetState(ctx)
+	require.NoError(t, err)
+	require.Equal(t, hash, state.NewHash)
+	require.NoError(t, store.Close(ctx))
+	head, err := lost.head.GetHead(spaceId)
+	require.NoError(t, err)
+	require.Equal(t, hash, head)
+}
+
 // a store that is there but not indexed, e.g. because the first read after a cold
 // sync failed, is indexed by the next node sync
 func TestIntegration_NotIndexedStore(t *testing.T) {

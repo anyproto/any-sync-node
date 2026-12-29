@@ -126,6 +126,32 @@ func TestIntegration_DrainAdoptRestore(t *testing.T) {
 	assert.ElementsMatch(t, []string{"objects", "state"}, colls)
 }
 
+// a store that lost its data in a power loss, and that the search at start missed,
+// is not handed off
+func TestIntegration_DrainEmptyStore(t *testing.T) {
+	node := newTestNode(t, "node", newMemBucket())
+	// the cycle that starts with the node would mix with the ones below
+	require.Eventually(t, func() bool { return node.resharder.stat.lastCycleUnix.Load() != 0 }, 10*time.Second, time.Millisecond)
+	spaceId := nodestorage.CreateIndexedStorage(t, node.storage, nodestorage.NewStorageCreatePayload(t), "hash")
+	nodestorage.CutPower(t, node.storage, spaceId)
+	node.nodeConf.EXPECT().IsResponsible(spaceId).AnyTimes().Return(false)
+	node.resharder.adoptFn = func(context.Context, string, *nodesyncproto.AdoptArchiveRequest) (*nodesyncproto.AdoptArchiveResponse, error) {
+		t.Error("the space is offered to an owner")
+		return nil, nodesyncproto.ErrUnexpected
+	}
+
+	// the first cycle finds it, and the next one has nothing to do
+	for range 2 {
+		node.resharder.drainCycle()
+		assert.EqualValues(t, 1, node.resharder.stat.errors.Load())
+		assert.Zero(t, node.resharder.stat.moved.Load())
+		assert.False(t, node.storage.SpaceExists(spaceId))
+		entry, err := node.storage.IndexStorage().SpaceStatusEntry(ctx, spaceId)
+		require.NoError(t, err)
+		assert.True(t, entry.Unindexed)
+	}
+}
+
 type testNode struct {
 	name         string
 	a            *app.App

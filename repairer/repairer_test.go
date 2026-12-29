@@ -3,6 +3,7 @@ package repairer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
@@ -67,7 +68,7 @@ func TestRepairer_RepairSpace(t *testing.T) {
 			fx.runCtxCancel()
 			return interrupted
 		})
-		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusError, []nodestorage.SpaceStatus{nodestorage.SpaceStatusOk, nodestorage.SpaceStatusUnindexed}).DoAndReturn(
+		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusError, []nodestorage.SpaceStatus{nodestorage.SpaceStatusOk}).DoAndReturn(
 			func(ctx context.Context, _ string, _ nodestorage.SpaceStatus, _ ...nodestorage.SpaceStatus) (bool, error) {
 				assert.NoError(t, ctx.Err())
 				return true, nil
@@ -83,14 +84,53 @@ func TestRepairer_RepairSpace(t *testing.T) {
 			fx.storage.EXPECT().SpaceExists(spaceId).Return(true)
 			fx.storage.EXPECT().IndexSpace(gomock.Any(), spaceId, true).Return(statusErr)
 			fx.indexStorage.EXPECT().SpaceStatus(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusOk, nil).AnyTimes()
-			fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusError, []nodestorage.SpaceStatus{nodestorage.SpaceStatusOk, nodestorage.SpaceStatusUnindexed}).Return(true, nil)
+			fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusError, []nodestorage.SpaceStatus{nodestorage.SpaceStatusOk}).Return(true, nil)
 
 			assert.ErrorIs(t, fx.repairSpace(spaceId), statusErr)
 		}
 	})
+	t.Run("a node sync looks at the space meanwhile: the db stays", func(t *testing.T) {
+		fx := newFixture(t)
+		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusError, NewHash: "someHash"}, nil)
+		fx.storage.EXPECT().SpaceExists(spaceId).Return(true)
+		gomock.InOrder(
+			fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusOk, []nodestorage.SpaceStatus{nodestorage.SpaceStatusError}).Return(true, nil),
+			// the open waits for the one of the node sync and gets its error
+			fx.storage.EXPECT().IndexSpace(gomock.Any(), spaceId, true).Return(coldsync.ErrSpaceExistsLocally),
+			fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusError, []nodestorage.SpaceStatus{nodestorage.SpaceStatusOk}).Return(true, nil),
+		)
+		assert.ErrorIs(t, fx.repairSpace(spaceId), coldsync.ErrSpaceExistsLocally)
+	})
+	t.Run("damaged store quarantined by the open: pulled", func(t *testing.T) {
+		fx := newFixture(t)
+		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusError, NewHash: "someHash"}, nil)
+		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusOk, []nodestorage.SpaceStatus{nodestorage.SpaceStatusError}).Return(true, nil)
+		fx.storage.EXPECT().SpaceExists(spaceId).Return(true)
+		fx.nodeConf.EXPECT().NodeIds(spaceId).Return([]string{"p1"})
+		gomock.InOrder(
+			fx.storage.EXPECT().IndexSpace(gomock.Any(), spaceId, true).Return(nodestorage.ErrStoreDamaged),
+			fx.indexStorage.EXPECT().SpaceStatus(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusOk, nil),
+			fx.coldSync.EXPECT().Sync(gomock.Any(), spaceId, "p1").Return(nil),
+			fx.storage.EXPECT().IndexSpace(gomock.Any(), spaceId, true).Return(nil),
+		)
+		require.NoError(t, fx.repairSpace(spaceId))
+		assert.Equal(t, uint32(1), fx.stat.quarantined.Load())
+		assert.Equal(t, uint32(1), fx.stat.repaired.Load())
+	})
+	t.Run("store gone since the status is Ok: no quarantine, no pull, no Error", func(t *testing.T) {
+		fx := newFixture(t)
+		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusError, NewHash: "someHash"}, nil)
+		gomock.InOrder(
+			fx.storage.EXPECT().SpaceExists(spaceId).Return(true),
+			fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusOk, []nodestorage.SpaceStatus{nodestorage.SpaceStatusError}).Return(true, nil),
+			fx.storage.EXPECT().IndexSpace(gomock.Any(), spaceId, true).Return(spacestorage.ErrSpaceStorageMissing),
+		)
+		require.NoError(t, fx.repairSpace(spaceId))
+	})
 	t.Run("deleted since the cycle started: nothing is touched", func(t *testing.T) {
 		fx := newFixture(t)
 		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusRemovePrepare, NewHash: "someHash"}, nil)
+		fx.storage.EXPECT().SpaceExists(spaceId).Return(true)
 		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusOk, []nodestorage.SpaceStatus{nodestorage.SpaceStatusError}).Return(false, nil)
 
 		assert.ErrorIs(t, fx.repairSpace(spaceId), errStatusChanged)
@@ -115,7 +155,7 @@ func TestRepairer_RepairSpace(t *testing.T) {
 		fx.nodeConf.EXPECT().NodeIds(spaceId).Return([]string{"p1", "p2"})
 		fx.coldSync.EXPECT().Sync(gomock.Any(), spaceId, "p1").Return(errors.New("unreachable"))
 		fx.coldSync.EXPECT().Sync(gomock.Any(), spaceId, "p2").Return(errors.New("unreachable"))
-		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusError, []nodestorage.SpaceStatus{nodestorage.SpaceStatusOk, nodestorage.SpaceStatusUnindexed}).Return(true, nil)
+		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusError, []nodestorage.SpaceStatus{nodestorage.SpaceStatusOk}).Return(true, nil)
 
 		err := fx.repairSpace(spaceId)
 		assert.ErrorIs(t, err, errNoValidCopy)
@@ -141,7 +181,7 @@ func TestRepairer_RepairSpace(t *testing.T) {
 		fx.nodeConf.EXPECT().NodeIds(spaceId).Return([]string{"p1", "p2"})
 		fx.coldSync.EXPECT().Sync(gomock.Any(), spaceId, "p1").Return(spacesyncproto.ErrSpaceMissing)
 		fx.coldSync.EXPECT().Sync(gomock.Any(), spaceId, "p2").Return(spacesyncproto.ErrSpaceMissing)
-		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusError, []nodestorage.SpaceStatus{nodestorage.SpaceStatusOk, nodestorage.SpaceStatusUnindexed}).Return(true, nil)
+		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusError, []nodestorage.SpaceStatus{nodestorage.SpaceStatusOk}).Return(true, nil)
 
 		assert.ErrorIs(t, fx.repairSpace(spaceId), errNoValidCopy)
 	})
@@ -153,7 +193,7 @@ func TestRepairer_RepairSpace(t *testing.T) {
 		fx.nodeConf.EXPECT().NodeIds(spaceId).Return([]string{"p1"})
 		fx.coldSync.EXPECT().Sync(gomock.Any(), spaceId, "p1").Return(nil)
 		fx.storage.EXPECT().IndexSpace(gomock.Any(), spaceId, true).Return(errors.New("malformed database"))
-		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusError, []nodestorage.SpaceStatus{nodestorage.SpaceStatusOk, nodestorage.SpaceStatusUnindexed}).Return(true, nil)
+		fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusError, []nodestorage.SpaceStatus{nodestorage.SpaceStatusOk}).Return(true, nil)
 
 		assert.Error(t, fx.repairSpace(spaceId))
 	})
@@ -174,7 +214,7 @@ func TestRepairer_FailedRepairKeepsError(t *testing.T) {
 	// opening a damaged store quarantines it and removes its status
 	storage.EXPECT().IndexSpace(gomock.Any(), spaceId, true).DoAndReturn(func(ctx context.Context, _ string, _ bool) error {
 		require.NoError(t, index.Unindex(ctx, spaceId))
-		return spacestorage.ErrSpaceStorageMissing
+		return nodestorage.ErrStoreDamaged
 	})
 	fx.nodeConf.EXPECT().NodeIds(spaceId).Return([]string{"p1"})
 	fx.coldSync.EXPECT().Sync(gomock.Any(), spaceId, "p1").Return(errors.New("unreachable"))
@@ -184,6 +224,50 @@ func TestRepairer_FailedRepairKeepsError(t *testing.T) {
 	status, err := index.SpaceStatus(ctx, spaceId)
 	require.NoError(t, err)
 	assert.Equal(t, nodestorage.SpaceStatusError, status)
+}
+
+// Error refuses a client's copy, so a space whose store held no data must not get
+// it back, whoever opened the store.
+func TestRepairer_StatusAfterFailedOpen(t *testing.T) {
+	for name, tt := range map[string]struct {
+		openErr error
+		cancel  bool
+		want    nodestorage.SpaceStatus
+	}{
+		"empty store, cancelled while another open takes it away": {openErr: context.Canceled, cancel: true, want: nodestorage.SpaceStatusUnindexed},
+		"empty store, a node sync takes it away":                  {openErr: coldsync.ErrSpaceExistsLocally, want: nodestorage.SpaceStatusUnindexed},
+		"empty store, taken away after a refused open":            {openErr: nodestorage.ErrStatusRefused, want: nodestorage.SpaceStatusUnindexed},
+		"empty store that can't be moved":                         {openErr: fmt.Errorf("%w; can't move", nodestorage.ErrStoreEmpty), want: nodestorage.SpaceStatusUnindexed},
+		"damaged store, cancelled":                                {openErr: nodestorage.ErrStoreDamaged, cancel: true, want: nodestorage.SpaceStatusError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			index, err := nodestorage.OpenIndexStorage(ctx, t.TempDir())
+			require.NoError(t, err)
+			defer index.Close()
+			require.NoError(t, index.UpdateHash(ctx, nodestorage.SpaceUpdate{SpaceId: spaceId, NewHash: "hash"}))
+			require.NoError(t, index.MarkError(ctx, spaceId, "failed archive upload"))
+
+			storage := mock_nodestorage.NewMockNodeStorage(gomock.NewController(t))
+			storage.EXPECT().IndexStorage().Return(index).AnyTimes()
+			fx := newFixture(t)
+			fx.repairer.storage = storage
+			storage.EXPECT().SpaceExists(spaceId).Return(true)
+			storage.EXPECT().IndexSpace(gomock.Any(), spaceId, true).DoAndReturn(func(context.Context, string, bool) error {
+				require.NoError(t, index.Unindex(ctx, spaceId))
+				if tt.cancel {
+					fx.runCtxCancel()
+				}
+				return tt.openErr
+			})
+			require.ErrorIs(t, fx.repairSpace(spaceId), tt.openErr)
+			entry, err := index.SpaceStatusEntry(ctx, spaceId)
+			require.NoError(t, err)
+			require.Equal(t, tt.want == nodestorage.SpaceStatusUnindexed, entry.Unindexed)
+			if !entry.Unindexed {
+				assert.Equal(t, tt.want, entry.Status)
+			}
+		})
+	}
 }
 
 func TestRepairer_RepairCycle(t *testing.T) {
