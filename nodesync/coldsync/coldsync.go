@@ -111,7 +111,7 @@ func (c *coldSync) ColdSyncHandle(req *nodesyncproto.ColdSyncRequest, stream nod
 	})
 	if err != nil {
 		log.Info("handle error", zap.Error(err))
-		if errors.Is(err, spacestorage.ErrSpaceStorageMissing) {
+		if errors.Is(err, spacestorage.ErrSpaceStorageMissing) || errors.Is(err, nodestorage.ErrStatusDeleted) {
 			return spacesyncproto.ErrSpaceMissing
 		}
 		return err

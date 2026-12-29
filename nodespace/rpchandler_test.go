@@ -3,11 +3,13 @@ package nodespace
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	anystore "github.com/anyproto/any-store"
@@ -16,6 +18,7 @@ import (
 	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/auth/mock_auth"
+	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/mock_commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
@@ -495,6 +498,82 @@ func TestRpcHandler_SpacePush(t *testing.T) {
 		assert.Equal(t, int32(1), fx.spaceLoads.Load())
 		assert.Zero(t, fx.deniedCount(t, "spacePush", "missing", true))
 	})
+
+	t.Run("push that joins a failing load creates the space", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mockAuth := mock_auth.NewMockAuthService(gomock.NewController(t))
+			mockAuth.EXPECT().IsAllow(gomock.Any(), wantAction).Return(true)
+			fx := newRpcHandlerFixture(t, mockAuth, auth.Config{})
+			fail := make(chan struct{})
+			created := mock_commonspace.NewMockSpace(gomock.NewController(t))
+			created.EXPECT().Close().Return(nil)
+			// as the space service does: only a load that knows the description creates the space
+			fx.handler.s.spaceCache = ocache.New(func(ctx context.Context, _ string) (ocache.Object, error) {
+				if _, ok := ctx.Value(commonspace.AddSpaceCtxKey).(commonspace.SpaceDescription); ok {
+					return created, nil
+				}
+				<-fail
+				return nil, spacesyncproto.ErrSpaceMissing
+			})
+			defer func() { require.NoError(t, fx.handler.s.spaceCache.Close()) }()
+
+			headUpdateErr := make(chan error, 1)
+			go func() {
+				_, err := fx.handler.s.GetSpace(context.Background(), testSpaceId)
+				headUpdateErr <- err
+			}()
+			synctest.Wait()
+			go func() {
+				// the push waits for the load
+				synctest.Wait()
+				close(fail)
+			}()
+			_, err := fx.handler.SpacePush(fx.treePeerCtx(t), spacePushReq(testSpaceId, nil))
+			require.NoError(t, err)
+			require.ErrorIs(t, <-headUpdateErr, spacesyncproto.ErrSpaceMissing)
+		})
+	})
+}
+
+func TestRpcHandler_addSpace(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		load  func(cancel context.CancelFunc) error
+		loads int
+	}{
+		{
+			name:  "always joins a failing load",
+			load:  func(context.CancelFunc) error { return spacesyncproto.ErrSpaceMissing },
+			loads: addSpaceAttempts,
+		},
+		{
+			name:  "own load fails",
+			load:  func(context.CancelFunc) error { return fmt.Errorf("init settings: %w", spacesyncproto.ErrSpaceMissing) },
+			loads: 1,
+		},
+		{
+			name: "context ends",
+			load: func(cancel context.CancelFunc) error {
+				cancel()
+				return spacesyncproto.ErrSpaceMissing
+			},
+			loads: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			loads := 0
+			h := &rpcHandler{s: &service{spaceCache: ocache.New(func(context.Context, string) (ocache.Object, error) {
+				loads++
+				return nil, tc.load(cancel)
+			})}}
+			defer func() { require.NoError(t, h.s.spaceCache.Close()) }()
+
+			require.ErrorIs(t, h.addSpace(ctx, testSpaceId), spacesyncproto.ErrSpaceMissing)
+			require.Equal(t, tc.loads, loads)
+		})
+	}
 }
 
 func TestRpcHandler_AclAddRecord(t *testing.T) {

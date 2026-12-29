@@ -321,6 +321,19 @@ func TestStorageService_SpaceStorage(t *testing.T) {
 	})
 }
 
+func TestStorageService_TryLockAndDo(t *testing.T) {
+	t.Run("doesn't run for a deleted space", func(t *testing.T) {
+		const spaceId = "space.1"
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		for _, status := range []SpaceStatus{SpaceStatusRemovePrepare, SpaceStatusRemove} {
+			require.NoError(t, ss.IndexStorage().SetSpaceStatus(ctx, spaceId, status, ""))
+			err := ss.TryLockAndDo(ctx, spaceId, func() error { return errors.New("called") })
+			require.ErrorIs(t, err, ErrStatusDeleted)
+		}
+	})
+}
+
 func TestStorageService_TryLockAndOpenDb(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		ss := newStorageService(t)
