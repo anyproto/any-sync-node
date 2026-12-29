@@ -16,7 +16,7 @@ import (
 
 	"github.com/anyproto/any-sync-node/archive"
 	"github.com/anyproto/any-sync-node/archive/archivestore"
-	"github.com/anyproto/any-sync-node/nodehead"
+	"github.com/anyproto/any-sync-node/nodespace"
 	"github.com/anyproto/any-sync-node/nodestorage"
 	"github.com/anyproto/any-sync-node/nodesync/hotsync"
 	"github.com/anyproto/any-sync-node/nodesync/nodesyncproto"
@@ -61,11 +61,11 @@ type Config struct {
 type resharder struct {
 	nodeConf     nodeconf.Service
 	storage      nodestorage.NodeStorage
-	nodeHead     nodehead.NodeHead
 	archive      archive.Archive
 	archiveStore archivestore.ArchiveStore
 	pool         pool.Pool
 	hotSync      hotsync.HotSync
+	spaceService nodespace.Service
 	conf         Config
 
 	trigger      chan struct{}
@@ -81,11 +81,11 @@ type resharder struct {
 func (r *resharder) Init(a *app.App) (err error) {
 	r.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
 	r.storage = a.MustComponent(nodestorage.CName).(nodestorage.NodeStorage)
-	r.nodeHead = a.MustComponent(nodehead.CName).(nodehead.NodeHead)
 	r.archive = a.MustComponent(archive.CName).(archive.Archive)
 	r.archiveStore = a.MustComponent(archivestore.CName).(archivestore.ArchiveStore)
 	r.pool = a.MustComponent(pool.CName).(pool.Pool)
 	r.hotSync = a.MustComponent(hotsync.CName).(hotsync.HotSync)
+	r.spaceService = a.MustComponent(nodespace.CName).(nodespace.Service)
 	if g, ok := a.Component("config").(configGetter); ok {
 		r.conf = g.GetResharder()
 	}
@@ -305,8 +305,9 @@ func (r *resharder) drainSpace(spaceId string) (ok bool, err error) {
 			// the object is gone but the db is present: repair the status first
 			// (opening a space whose index says Archived would trigger a restore
 			// of the very object that is missing) and hand it off as live
-			if err = index.SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusOk, ""); err != nil {
-				return false, err
+			replaced, rErr := index.ReplaceStatus(ctx, spaceId, nodestorage.SpaceStatusOk, nodestorage.SpaceStatusArchived)
+			if rErr != nil || !replaced {
+				return false, rErr
 			}
 			status = nodestorage.SpaceStatusOk
 		}
@@ -319,15 +320,11 @@ func (r *resharder) drainSpace(spaceId string) (ok bool, err error) {
 	eager := false
 	if status == nodestorage.SpaceStatusOk {
 		if !r.storage.SpaceExists(spaceId) {
-			// a damaged db can go to the quarantine at any time, and the archiver
-			// then sets Error. That is no hand-off: with Moved the sweeper would
-			// remove the archive object
-			cur, cErr := index.SpaceStatusEntry(ctx, spaceId)
-			if cErr != nil || cur.Unindexed || cur.Status != nodestorage.SpaceStatusOk {
-				return cErr == nil, cErr
-			}
-			// index entry without local data: nothing to hand off
-			return true, index.SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusMoved, "")
+			// index entry without local data: nothing to hand off. A space that was
+			// archived, deleted or quarantined since the entry was read keeps its
+			// status, and the next cycle decides: with Moved the sweeper would remove
+			// the archive object
+			return index.ReplaceStatus(ctx, spaceId, nodestorage.SpaceStatusMoved, nodestorage.SpaceStatusOk)
 		}
 		if newHash, compressedSize, uncompressedSize, err = r.archive.ForceArchive(ctx, spaceId); err != nil {
 			return false, err
@@ -375,7 +372,7 @@ func (r *resharder) drainSpace(spaceId string) (ok bool, err error) {
 			if errors.Is(aErr, nodesyncproto.ErrSpaceDeleted) {
 				// the network deleted this space: drop the local copy
 				log.Info("drain: space is deleted by the network", zap.String("spaceId", spaceId))
-				return true, r.deleteLocal(ctx, spaceId, entry)
+				return true, r.deleteLocal(ctx, spaceId)
 			}
 			log.Debug("drain: adopt failed", zap.String("spaceId", spaceId), zap.String("peerId", peerId), zap.Error(aErr))
 			continue
@@ -407,26 +404,34 @@ func (r *resharder) drainSpace(spaceId string) (ok bool, err error) {
 		log.Info("drain: heads changed during handoff, retrying next cycle", zap.String("spaceId", spaceId))
 		return false, nil
 	}
-	return true, r.deleteLocal(ctx, spaceId, entry)
+	return true, r.deleteLocal(ctx, spaceId)
 }
 
-func (r *resharder) deleteLocal(ctx context.Context, spaceId string, entry nodestorage.SpaceStatusEntry) (err error) {
-	// delete data first, status marker last: a crash in between leaves the
-	// space a drain candidate and the next cycle finishes the job
-	if r.storage.SpaceExists(spaceId) {
-		if err = r.storage.DeleteSpaceStorage(ctx, spaceId); err != nil {
-			return
-		}
-	} else {
-		if err = r.nodeHead.DeleteHeads(spaceId); err != nil {
-			log.Warn("drain: can't delete heads", zap.String("spaceId", spaceId), zap.Error(err))
-			err = nil
-		}
+func (r *resharder) deleteLocal(ctx context.Context, spaceId string) (err error) {
+	// the local copy goes first: once the object is gone, the node may adopt the
+	// space again and restore it. An Ok space is Moved together with its data, or
+	// it would be loaded again without them. Any other status stays until the
+	// object is gone, so that no other object is adopted in the meantime. A crash
+	// leaves a drain candidate for the next cycle, or only the object of a Moved
+	// space, which the archive sweeper collects.
+	closed, err := r.storage.DeleteSpaceStorage(ctx, spaceId, nodestorage.SpaceStatusMoved)
+	if closed {
+		// a loaded space would be used without its db, also after the node
+		// adopts it again
+		r.spaceService.EvictSpace(spaceId)
+	}
+	if err != nil {
+		return
 	}
 	if dErr := r.archiveStore.Delete(ctx, spaceId); dErr != nil && !errors.Is(dErr, archivestore.ErrNotFound) {
 		log.Warn("drain: can't delete archive object", zap.String("spaceId", spaceId), zap.Error(dErr))
 	}
-	if err = r.storage.IndexStorage().SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusMoved, ""); err != nil {
+	// a status that the deletion log wrote meanwhile stays: a deleted space that is
+	// marked Moved could be adopted again. Error comes from an archiver that found
+	// no store anymore. A space without a status would be fetched again.
+	if _, err = r.storage.IndexStorage().ReplaceStatus(context.WithoutCancel(ctx), spaceId, nodestorage.SpaceStatusMoved,
+		nodestorage.SpaceStatusOk, nodestorage.SpaceStatusArchived, nodestorage.SpaceStatusError,
+		nodestorage.SpaceStatusUnindexed); err != nil {
 		return
 	}
 	log.Info("space handed off and deleted locally", zap.String("spaceId", spaceId))

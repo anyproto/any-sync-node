@@ -240,6 +240,14 @@ func (c *cluster) stopLoops() {
 	}
 }
 
+// closeSpace unloads the space and returns when it's closed. EvictSpace would leave
+// it: its db is open.
+func (n *clusterNode) closeSpace(t *testing.T, spaceId string) {
+	closed, err := n.spaces.Cache().Remove(ctx, spaceId)
+	require.NoError(t, err)
+	require.True(t, closed)
+}
+
 // setDown makes the given nodes, and only them, unreachable for this node
 func (n *clusterNode) setDown(remotes ...*clusterNode) {
 	n.pool.down.Clear()

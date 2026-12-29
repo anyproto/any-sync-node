@@ -2,6 +2,7 @@ package spacechecker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,43 +14,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/anyproto/any-sync-node/nodespace/mock_nodespace"
 	"github.com/anyproto/any-sync-node/nodestorage"
 	"github.com/anyproto/any-sync-node/nodestorage/mock_nodestorage"
 )
-
-func TestFix_Removed(t *testing.T) {
-	const spaceId = "space.id"
-	ctx := context.Background()
-	for name, storageExists := range map[string]bool{"with a store": true, "only quarantined": false} {
-		t.Run(name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			storage := mock_nodestorage.NewMockNodeStorage(ctrl)
-			index := mock_nodestorage.NewMockIndexStorage(ctrl)
-			coordClient := mock_coordinatorclient.NewMockCoordinatorClient(ctrl)
-			nodeConf := mock_nodeconf.NewMockService(ctrl)
-			s := &spaceChecker{storageService: storage, coordClient: coordClient, nodeConf: nodeConf}
-			storeDir := filepath.Join(t.TempDir(), spaceId)
-			storage.EXPECT().IndexStorage().Return(index).AnyTimes()
-			storage.EXPECT().StoreDir(spaceId).Return(storeDir)
-			index.EXPECT().SpaceStatusEntry(ctx, spaceId).Return(nodestorage.SpaceStatusEntry{}, nil)
-			coordClient.EXPECT().StatusCheck(ctx, spaceId).Return(&coordinatorproto.SpaceStatusPayload{
-				Status: coordinatorproto.SpaceStatus_SpaceStatusDeleted,
-			}, nil)
-			nodeConf.EXPECT().IsResponsible(spaceId).Return(true)
-
-			if storageExists {
-				require.NoError(t, os.Mkdir(storeDir, 0o755))
-				storage.EXPECT().DeleteSpaceStorage(ctx, spaceId).Return(nil)
-			}
-			storage.EXPECT().DeleteQuarantined(spaceId).Return(nil)
-			index.EXPECT().SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusRemove, "").Return(nil)
-
-			res, err := s.Fix(ctx, spaceId)
-			require.NoError(t, err)
-			assert.True(t, res.IsFixed)
-		})
-	}
-}
 
 func TestLocalStatusString(t *testing.T) {
 	assert.Equal(t, "ok", localStatusString(nodestorage.SpaceStatusOk))
@@ -103,6 +71,56 @@ func TestValidate(t *testing.T) {
 			} else {
 				assert.Empty(t, res.Problems)
 			}
+		})
+	}
+}
+
+func TestFix_Removed(t *testing.T) {
+	const spaceId = "space.1"
+	ctx := context.Background()
+	deleteErr := errors.New("no status")
+	for _, tt := range []struct {
+		name          string
+		storageExists bool
+		closed        bool
+		err           error
+	}{
+		{"deleted", true, true, nil},
+		{"only quarantined", false, true, nil},
+		// the space would be used without its db
+		{"failed after the db was closed", true, true, deleteErr},
+		{"failed before anything was touched", true, false, deleteErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			storage := mock_nodestorage.NewMockNodeStorage(ctrl)
+			index := mock_nodestorage.NewMockIndexStorage(ctrl)
+			spaces := mock_nodespace.NewMockService(ctrl)
+			coord := mock_coordinatorclient.NewMockCoordinatorClient(ctrl)
+			conf := mock_nodeconf.NewMockService(ctrl)
+			s := &spaceChecker{storageService: storage, spaceService: spaces, coordClient: coord, nodeConf: conf}
+
+			storage.EXPECT().IndexStorage().Return(index).AnyTimes()
+			storeDir := filepath.Join(t.TempDir(), spaceId)
+			if tt.storageExists {
+				require.NoError(t, os.Mkdir(storeDir, 0o755))
+			}
+			storage.EXPECT().StoreDir(spaceId).Return(storeDir)
+			index.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusOk}, nil)
+			conf.EXPECT().IsResponsible(spaceId).Return(true)
+			coord.EXPECT().StatusCheck(gomock.Any(), spaceId).Return(&coordinatorproto.SpaceStatusPayload{
+				Status: coordinatorproto.SpaceStatus_SpaceStatusDeleted,
+			}, nil)
+			storage.EXPECT().DeleteSpaceStorage(gomock.Any(), spaceId, nodestorage.SpaceStatusRemove).Return(tt.closed, tt.err)
+			if tt.closed {
+				spaces.EXPECT().EvictSpace(spaceId)
+			}
+			if tt.err == nil {
+				storage.EXPECT().DeleteQuarantined(spaceId).Return(nil)
+			}
+			res, err := s.Fix(ctx, spaceId)
+			require.ErrorIs(t, err, tt.err)
+			assert.Equal(t, tt.err == nil, res.IsFixed)
 		})
 	}
 }

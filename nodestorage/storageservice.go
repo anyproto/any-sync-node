@@ -55,6 +55,7 @@ const (
 	createKeyVal optKey = 0
 	doKeyVal     optKey = 1
 	doAfterOpen  optKey = 2
+	deleteKeyVal optKey = 3
 )
 
 func anyStoreConfig(synchronous string) *anystore.Config {
@@ -88,7 +89,13 @@ type NodeStorage interface {
 	// but not for IndexSpace, which only reads what the store has. There is only one, to be set before Run.
 	OnSpaceChange(onChange func(spaceId string))
 	StoreDir(spaceId string) (path string)
-	DeleteSpaceStorage(ctx context.Context, spaceId string) error
+	// DeleteSpaceStorage closes the space db, removes its directory and writes
+	// the final status. Nobody can open or create the space between the last two.
+	// SpaceStatusMoved replaces only Ok or a missing status: the caller writes it
+	// over another one when the archive object is gone too.
+	// A loaded space is not unloaded: when closed is true, also with an error, it
+	// has no open db anymore and the caller evicts it.
+	DeleteSpaceStorage(ctx context.Context, spaceId string, status SpaceStatus) (closed bool, err error)
 	ForceRemove(id string) (err error)
 	GetStats(ctx context.Context, id string, treeTop int) (spaceStats SpaceStats, err error)
 	// DiskGen returns the storage-root generation marker; DiskGen().Fresh()
@@ -331,6 +338,17 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 			cont.debugInfo = info
 		}
 	}()
+
+	if deleteFn, ok := ctx.Value(deleteKeyVal).(func()); ok {
+		deleteFn()
+		// the loads that waited for the deletion get the answer of the new status.
+		// ErrLocked, if it still lets the space load or restores it
+		statusErr := s.checkStatus(context.WithoutCancel(ctx), id)
+		if statusErr == nil || errors.Is(statusErr, ErrArchived) {
+			statusErr = ErrLocked
+		}
+		return nil, statusErr
+	}
 
 	statusErr := s.checkStatus(ctx, id)
 	if statusErr != nil {
@@ -682,16 +700,45 @@ func (s *storageService) DumpStorage(ctx context.Context, id string, do func(pat
 	return do(tempDir)
 }
 
-func (s *storageService) DeleteSpaceStorage(ctx context.Context, spaceId string) error {
-	db, err := s.get(ctx, spaceId)
-	if err == nil {
-		db.Close()
+// DeleteSpaceStorage deletes inside a cache load that fails: it excludes other
+// loads and leaves no container with a closed db in the cache.
+func (s *storageService) DeleteSpaceStorage(ctx context.Context, spaceId string, status SpaceStatus) (closed bool, err error) {
+	var called bool
+	deleteCtx := context.WithValue(ctx, deleteKeyVal, func() {
+		called = true
+		if s.onDeleteStorage != nil {
+			s.onDeleteStorage(ctx, spaceId)
+		}
+		if err = os.RemoveAll(s.StoreDir(spaceId)); err != nil {
+			return
+		}
+		// the data is gone: an ended ctx must not leave the space loadable
+		ctx := context.WithoutCancel(ctx)
+		if status == SpaceStatusMoved {
+			// an archiver, a restore or the deletion log may have written another
+			// status just now: it stays. Without a status the space would read as Ok
+			// and be fetched again
+			_, err = s.indexStorage.ReplaceStatus(ctx, spaceId, status, SpaceStatusOk, SpaceStatusUnindexed)
+			return
+		}
+		err = s.indexStorage.SetSpaceStatus(ctx, spaceId, status, "")
+	})
+	for ctx.Err() == nil {
+		_, getErr := s.cache.Get(deleteCtx, spaceId)
+		if called {
+			return true, err
+		}
+		if getErr == nil {
+			// the db is open: close it and take the free entry
+			var removed bool
+			removed, getErr = s.cache.Remove(ctx, spaceId)
+			closed = closed || removed
+		}
+		if errors.Is(getErr, ocache.ErrClosed) {
+			return closed, getErr
+		}
 	}
-	spacePath := s.StoreDir(spaceId)
-	if s.onDeleteStorage != nil {
-		s.onDeleteStorage(ctx, spaceId)
-	}
-	return os.RemoveAll(spacePath)
+	return closed, ctx.Err()
 }
 
 func (s *storageService) AllSpaceIds() (ids []string, err error) {
@@ -759,8 +806,21 @@ func newStorageContainer(db anystore.DB, id string) *storageContainer {
 	}
 }
 
+// Close closes the db also when it is in use. Acquire fails from then on.
 func (s *storageContainer) Close() (err error) {
+	s.mx.Lock()
+	s.isClosing = true
+	ch := make(chan struct{})
+	s.closeCh = ch
+	s.mx.Unlock()
+	defer close(ch)
 	return s.db.Close()
+}
+
+func (s *storageContainer) closed() bool {
+	s.mx.Lock()
+	defer s.mx.Unlock()
+	return s.isClosing
 }
 
 func (s *storageContainer) Acquire() (anystore.DB, error) {

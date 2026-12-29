@@ -404,6 +404,14 @@ func (a *archive) check(ctx context.Context) error {
 				skip++
 				continue
 			}
+			status, sErr := indexStore.SpaceStatus(ctx, spaceId)
+			if sErr != nil {
+				return sErr
+			}
+			if status != nodestorage.SpaceStatusOk {
+				// deleted or handed off since it was selected: the new status stays
+				continue
+			}
 			a.stat.archiveError.Add(1)
 			return indexStore.MarkError(ctx, spaceId, err.Error())
 		}

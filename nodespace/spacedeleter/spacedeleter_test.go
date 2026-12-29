@@ -2,6 +2,7 @@ package spacedeleter
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/anyproto/any-sync-node/nodespace"
 	"github.com/anyproto/any-sync-node/nodespace/mock_nodespace"
 	"github.com/anyproto/any-sync-node/nodestorage"
+	"github.com/anyproto/any-sync-node/nodestorage/mock_nodestorage"
 	"github.com/anyproto/any-sync-node/nodesync"
 	"github.com/anyproto/any-sync-node/nodesync/mock_nodesync"
 
@@ -42,6 +44,7 @@ func TestSpaceDeleter_Run_Ok(t *testing.T) {
 	err = store.StateStorage().SetHash(ctx, "456")
 	require.NoError(t, err)
 	lg := mockDeletionLog(store.Id())
+	fx.spaceService.EXPECT().EvictSpace(store.Id())
 
 	fx.coordClient.EXPECT().DeletionLog(gomock.Any(), "", logLimit).Return(lg, nil).AnyTimes()
 	store.Close(context.Background())
@@ -73,6 +76,7 @@ func TestSpaceDeleter_Run_Remove_Ok(t *testing.T) {
 	store, err := fx.storage.CreateSpaceStorage(ctx, payload)
 	require.NoError(t, err)
 	lg := mockDeletionLogNewPush(store.Id())
+	fx.spaceService.EXPECT().EvictSpace(store.Id())
 
 	fx.coordClient.EXPECT().DeletionLog(gomock.Any(), "", logLimit).Return(lg, nil).AnyTimes()
 	store.Close(context.Background())
@@ -100,6 +104,7 @@ func TestSpaceDeleter_Run_Quarantined(t *testing.T) {
 	}
 	deleted, cancelled, pending := quarantine("space3"), quarantine("space1"), quarantine("space2")
 
+	fx.spaceService.EXPECT().EvictSpace("space3")
 	fx.coordClient.EXPECT().DeletionLog(gomock.Any(), "", logLimit).Return(mockDeletionLog("space3"), nil).AnyTimes()
 	close(fx.waiterChan)
 	<-fx.deleter.testChan
@@ -109,12 +114,53 @@ func TestSpaceDeleter_Run_Quarantined(t *testing.T) {
 	assert.DirExists(t, pending)
 }
 
+func TestSpaceDeleter_Run_RepeatedRecord(t *testing.T) {
+	fx := newSpaceDeleterFixture(t)
+	defer fx.stop(t)
+	fx.nodeConf.EXPECT().IsResponsible(gomock.Any()).Return(true).AnyTimes()
+	require.NoError(t, os.MkdirAll(fx.storage.StoreDir("space3"), 0o755))
+	quarantined, err := fx.storage.QuarantineSpace(ctx, "space3")
+	require.NoError(t, err)
+	// the node stopped before the end of the deletion
+	require.NoError(t, fx.storage.IndexStorage().SetSpaceStatus(ctx, "space3", nodestorage.SpaceStatusRemove, ""))
+
+	lg := mockDeletionLog("space3")
+	fx.coordClient.EXPECT().DeletionLog(gomock.Any(), "", logLimit).Return(lg, nil).AnyTimes()
+	close(fx.waiterChan)
+	<-fx.deleter.testChan
+
+	assert.NoDirExists(t, quarantined)
+	id, err := fx.storage.IndexStorage().DeletionLogId(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, lg[2].Id, id)
+}
+
+func TestSpaceDeleter_Run_AdoptedMeanwhile(t *testing.T) {
+	fx := newSpaceDeleterFixture(t)
+	defer fx.stop(t)
+	fx.nodeConf.EXPECT().IsResponsible(gomock.Any()).Return(true).AnyTimes()
+	fx.spaceService.EXPECT().EvictSpace("space3")
+	// an adoption that began before the deletion ends while the object is deleted
+	fx.deleteObject = func(ctx context.Context) error {
+		return fx.storage.IndexStorage().MarkArchivedRemote(ctx, "space3", "hash", 1, 1)
+	}
+	fx.coordClient.EXPECT().DeletionLog(gomock.Any(), "", logLimit).Return(mockDeletionLog("space3"), nil).AnyTimes()
+	close(fx.waiterChan)
+	<-fx.deleter.testChan
+
+	// the record isn't processed again
+	status, err := fx.storage.IndexStorage().SpaceStatus(ctx, "space3")
+	require.NoError(t, err)
+	assert.Equal(t, nodestorage.SpaceStatusRemove, status)
+}
+
 func TestSpaceDeleter_Run_QuarantineUnreadable(t *testing.T) {
 	fx := newSpaceDeleterFixture(t)
 	defer fx.stop(t)
 	fx.nodeConf.EXPECT().IsResponsible(gomock.Any()).Return(true).AnyTimes()
 	require.NoError(t, os.WriteFile(fx.storage.StoreDir(".quarantine"), nil, 0o644))
 
+	fx.spaceService.EXPECT().EvictSpace("space3")
 	lg := mockDeletionLog("space3")
 	fx.coordClient.EXPECT().DeletionLog(gomock.Any(), "", logLimit).Return(lg, nil).AnyTimes()
 	close(fx.waiterChan)
@@ -153,6 +199,7 @@ func TestSpaceDeleter_Run_Ok_NoStorage(t *testing.T) {
 	defer fx.stop(t)
 	fx.nodeConf.EXPECT().IsResponsible(gomock.Any()).Return(true).AnyTimes()
 	lg := mockDeletionLog("space3")
+	fx.spaceService.EXPECT().EvictSpace("space3")
 
 	fx.coordClient.EXPECT().DeletionLog(gomock.Any(), "", logLimit).Return(lg, nil).AnyTimes()
 
@@ -165,6 +212,66 @@ func TestSpaceDeleter_Run_Ok_NoStorage(t *testing.T) {
 	status, err := fx.storage.IndexStorage().SpaceStatus(ctx, "space3")
 	require.NoError(t, err)
 	require.Equal(t, nodestorage.SpaceStatusRemove, status)
+}
+
+func TestSpaceDeleter_TimeoutRepeatsRecord(t *testing.T) {
+	fx := newSpaceDeleterFixture(t)
+	defer fx.stop(t)
+	payload := nodestorage.NewStorageCreatePayload(t)
+	spaceId := payload.SpaceHeaderWithId.Id
+	_, err := fx.storage.CreateSpaceStorage(ctx, payload)
+	require.NoError(t, err)
+	rec := &coordinatorproto.DeletionLogRecord{Id: "1", SpaceId: spaceId, Status: coordinatorproto.DeletionLogRecordStatus_Remove}
+
+	// the time is up during the deletion of the archive object: the space is
+	// removed, but the cursor stays
+	recordCtx, cancel := context.WithCancel(ctx)
+	fx.deleteObject = func(ctx context.Context) error {
+		cancel()
+		return ctx.Err()
+	}
+	fx.spaceService.EXPECT().EvictSpace(spaceId)
+	require.ErrorIs(t, fx.deleter.processDeletionRecord(recordCtx, rec), context.Canceled)
+	require.False(t, fx.storage.SpaceExists(spaceId))
+	status, err := fx.storage.IndexStorage().SpaceStatus(ctx, spaceId)
+	require.NoError(t, err)
+	require.Equal(t, nodestorage.SpaceStatusRemove, status)
+	_, err = fx.storage.IndexStorage().DeletionLogId(ctx)
+	require.ErrorIs(t, err, nodestorage.ErrNoDeletionLogId)
+
+	var deleted bool
+	fx.deleteObject = func(context.Context) error {
+		deleted = true
+		return nil
+	}
+	require.NoError(t, fx.deleter.processDeletionRecord(ctx, rec))
+	require.True(t, deleted, "the object is deleted in the next pass")
+	id, err := fx.storage.IndexStorage().DeletionLogId(ctx)
+	require.NoError(t, err)
+	require.Equal(t, rec.Id, id)
+}
+
+func TestSpaceDeleter_FailedDeletion(t *testing.T) {
+	const spaceId = "space.1"
+	deleteErr := errors.New("no status")
+	for _, closed := range []bool{true, false} {
+		ctrl := gomock.NewController(t)
+		storage := mock_nodestorage.NewMockNodeStorage(ctrl)
+		index := mock_nodestorage.NewMockIndexStorage(ctrl)
+		spaces := mock_nodespace.NewMockService(ctrl)
+		s := &spaceDeleter{deletionStorage: index, storageProvider: storage, spaceService: spaces}
+
+		index.EXPECT().SpaceStatus(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusRemovePrepare, nil)
+		storage.EXPECT().DeleteSpaceStorage(gomock.Any(), spaceId, nodestorage.SpaceStatusRemove).Return(closed, deleteErr)
+		if closed {
+			// the space would be used without its db
+			spaces.EXPECT().EvictSpace(spaceId)
+		}
+		// no SetDeletionLogId: the next pass processes the record again
+		require.ErrorIs(t, s.processDeletionRecord(ctx, &coordinatorproto.DeletionLogRecord{
+			Id: "1", SpaceId: spaceId, Status: coordinatorproto.DeletionLogRecordStatus_Remove,
+		}), deleteErr)
+	}
 }
 
 type forceRemover interface {
@@ -180,6 +287,7 @@ func TestSpaceDeleter_Run_Ok_EmptyStorage(t *testing.T) {
 	store, err := fx.storage.CreateSpaceStorage(ctx, payload)
 	require.NoError(t, err)
 	lg := mockDeletionLog(store.Id())
+	fx.spaceService.EXPECT().EvictSpace(store.Id())
 	collNames, err := store.AnyStore().GetCollectionNames(ctx)
 	require.NoError(t, err)
 	for _, name := range collNames {
@@ -242,8 +350,9 @@ type spaceDeleterFixture struct {
 	deleter      *spaceDeleter
 	waiterChan   chan struct{}
 	ctrl         *gomock.Controller
-	dir          string
 	app          *app.App
+	// deleteObject answers the deletion of archive objects
+	deleteObject func(ctx context.Context) error
 }
 
 type storeConfig string
@@ -256,8 +365,7 @@ func (sc storeConfig) GetStorage() nodestorage.Config {
 }
 
 func newSpaceDeleterFixture(t *testing.T) *spaceDeleterFixture {
-	dir, err := os.MkdirTemp("", "")
-	require.NoError(t, err)
+	dir := t.TempDir()
 	a := new(app.App)
 	ctrl := gomock.NewController(t)
 	waiterChan := make(chan struct{})
@@ -276,7 +384,9 @@ func newSpaceDeleterFixture(t *testing.T) *spaceDeleterFixture {
 	anymock.ExpectComp(nodeConfMock.EXPECT(), nodeconf.CName)
 	anymock.ExpectComp(archiveStore.EXPECT(), archivestore.CName)
 	anymock.ExpectComp(nodeHead.EXPECT(), nodehead.CName)
-	archiveStore.EXPECT().Delete(gomock.Any(), gomock.Any()).AnyTimes().Return(archivestore.ErrDisabled)
+	fx := &spaceDeleterFixture{deleteObject: func(context.Context) error { return archivestore.ErrDisabled }}
+	archiveStore.EXPECT().Delete(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(
+		func(ctx context.Context, _ string) error { return fx.deleteObject(ctx) })
 	nodeHead.EXPECT().DeleteHeads(gomock.Any()).AnyTimes().Return(nil)
 	nodeSync.EXPECT().WaitSyncOnStart().Return(waiterChan).AnyTimes()
 	deleter := New().(*spaceDeleter)
@@ -290,19 +400,18 @@ func newSpaceDeleterFixture(t *testing.T) *spaceDeleterFixture {
 		Register(archiveStore).
 		Register(nodeHead).
 		Register(deleter)
-	err = a.Start(context.Background())
+	err := a.Start(context.Background())
 	require.NoError(t, err)
-	return &spaceDeleterFixture{
-		coordClient:  coordClient,
-		spaceService: spaceService,
-		storage:      storage,
-		nodesync:     nodeSync,
-		nodeConf:     nodeConfMock,
-		deleter:      deleter,
-		waiterChan:   waiterChan,
-		ctrl:         ctrl,
-		app:          a,
-	}
+	fx.coordClient = coordClient
+	fx.spaceService = spaceService
+	fx.storage = storage
+	fx.nodesync = nodeSync
+	fx.nodeConf = nodeConfMock
+	fx.deleter = deleter
+	fx.waiterChan = waiterChan
+	fx.ctrl = ctrl
+	fx.app = a
+	return fx
 }
 
 const testSaveDelay = 500 * time.Millisecond
@@ -313,6 +422,4 @@ func (fx *spaceDeleterFixture) stop(t *testing.T) {
 	err := fx.app.Close(context.Background())
 	require.NoError(t, err)
 	fx.ctrl.Finish()
-	err = os.RemoveAll(fx.dir)
-	require.NoError(t, err)
 }

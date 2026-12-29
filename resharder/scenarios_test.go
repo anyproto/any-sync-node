@@ -8,6 +8,7 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"time"
 
 	anystore "github.com/anyproto/any-store"
 	"github.com/anyproto/any-store/anyenc"
@@ -25,13 +26,16 @@ import (
 	"github.com/anyproto/any-sync-node/archive/adopter"
 	"github.com/anyproto/any-sync-node/nodehead"
 	"github.com/anyproto/any-sync-node/nodehead/mock_nodehead"
+	"github.com/anyproto/any-sync-node/nodespace"
+	"github.com/anyproto/any-sync-node/nodespace/mock_nodespace"
 	"github.com/anyproto/any-sync-node/nodestorage"
 	"github.com/anyproto/any-sync-node/nodesync/hotsync"
 	"github.com/anyproto/any-sync-node/nodesync/hotsync/mock_hotsync"
 	"github.com/anyproto/any-sync-node/nodesync/nodesyncproto"
 )
 
-const scenarioNetworkId = "testnet"
+// scenarioNetworkId is an encoded network key: real spaces verify acl records against it
+const scenarioNetworkId = "N83gJpVd9MuNRZAuJLZ7LiMntTThhPc6DtzWWVjb1M3PouVU"
 
 // TestScenario_AddNode covers the "add new node(s)" operation end to end over
 // real chash rings: nodes A,B,C hold every space (3 nodes, RF=3); node D is
@@ -165,21 +169,26 @@ func newScenarioNet(t *testing.T, names ...string) *scenarioNet {
 	for _, name := range names {
 		conf := newRingConf(name)
 		net.confs[name] = conf
-		net.nodes[name] = newScenarioNode(t, name, net.bucket, conf, history)
-	}
-	// route adopt calls to the target node's adopter with the sender identity
-	for _, name := range names {
-		sender := name
-		net.nodes[sender].resharder.adoptFn = func(_ context.Context, peerId string, req *nodesyncproto.AdoptArchiveRequest) (*nodesyncproto.AdoptArchiveResponse, error) {
-			target, ok := net.nodes[peerId]
-			if !ok {
-				return nil, fmt.Errorf("unknown peer %s", peerId)
-			}
-			return target.adopter.AdoptArchive(peer.CtxWithPeerId(ctx, sender), req)
-		}
+		net.addNode(newScenarioNode(t, name, net.bucket, conf, history))
 	}
 	net.historyRef = history
 	return net
+}
+
+// addNode routes the node's adopt calls to the target's adopter with the sender identity.
+func (net *scenarioNet) addNode(node *testNode) {
+	// the drain that runs on the start must not meet the cycles of the tests
+	require.Eventually(net.t, func() bool {
+		return node.resharder.stat.lastCycleUnix.Load() != 0
+	}, time.Second*5, time.Millisecond)
+	net.nodes[node.name] = node
+	node.resharder.adoptFn = func(_ context.Context, peerId string, req *nodesyncproto.AdoptArchiveRequest) (*nodesyncproto.AdoptArchiveResponse, error) {
+		target, ok := net.nodes[peerId]
+		if !ok {
+			return nil, fmt.Errorf("unknown peer %s", peerId)
+		}
+		return target.adopter.AdoptArchive(peer.CtxWithPeerId(ctx, node.name), req)
+	}
 }
 
 func (net *scenarioNet) setTreeNodes(epoch uint64, names ...string) {
@@ -246,6 +255,9 @@ func newScenarioNode(t *testing.T, name string, bucket *memBucket, conf *ringCon
 	hotSync := mock_hotsync.NewMockHotSync(ctrl)
 	anymock.ExpectComp(nodeHead.EXPECT(), nodehead.CName)
 	anymock.ExpectComp(hotSync.EXPECT(), hotsync.CName)
+	spaceService := mock_nodespace.NewMockService(ctrl)
+	anymock.ExpectComp(spaceService.EXPECT(), nodespace.CName)
+	spaceService.EXPECT().EvictSpace(gomock.Any()).AnyTimes()
 	nodeHead.EXPECT().SetHead(gomock.Any(), gomock.Any()).AnyTimes().Return(0, nil)
 	nodeHead.EXPECT().DeleteHeads(gomock.Any()).AnyTimes().Return(nil)
 	hotSync.EXPECT().SetMetric(gomock.Any(), gomock.Any()).AnyTimes()
@@ -260,6 +272,7 @@ func newScenarioNode(t *testing.T, name string, bucket *memBucket, conf *ringCon
 		Register(conf).
 		Register(history).
 		Register(hotSync).
+		Register(spaceService).
 		Register(rpctest.NewTestPool()).
 		Register(n.adopter).
 		Register(n.resharder)

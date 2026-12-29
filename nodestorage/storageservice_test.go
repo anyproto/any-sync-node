@@ -16,10 +16,12 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	anystore "github.com/anyproto/any-store"
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/headsync/statestorage"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/testutil/anymock"
@@ -260,17 +262,52 @@ func TestStorageService_SpaceStorage(t *testing.T) {
 		ss := newStorageService(t)
 		defer ss.Close(ctx)
 		payload := NewStorageCreatePayload(t)
+		spaceId := payload.SpaceHeaderWithId.Id
 		_, err := ss.CreateSpaceStorage(ctx, payload)
 		require.NoError(t, err)
-		err = ss.DeleteSpaceStorage(ctx, payload.SpaceHeaderWithId.Id)
+		closed, err := ss.DeleteSpaceStorage(ctx, spaceId, SpaceStatusMoved)
 		require.NoError(t, err)
-		require.NoDirExists(t, ss.StoreDir(payload.SpaceHeaderWithId.Id))
+		require.True(t, closed)
+		require.NoDirExists(t, ss.StoreDir(spaceId))
+		status, err := ss.IndexStorage().SpaceStatus(ctx, spaceId)
+		require.NoError(t, err)
+		require.Equal(t, SpaceStatusMoved, status)
+
+		// no container with a closed db stays: the space can be stored again
+		require.NoError(t, ss.IndexStorage().SetSpaceStatus(ctx, spaceId, SpaceStatusOk, ""))
+		st, err := ss.CreateSpaceStorage(ctx, payload)
+		require.NoError(t, err)
+		_, err = st.StateStorage().GetState(ctx)
+		require.NoError(t, err)
+		require.NoError(t, st.Close(ctx))
+		require.NoError(t, ss.ForceRemove(spaceId))
 	})
 	t.Run("delete missing", func(t *testing.T) {
 		ss := newStorageService(t)
 		defer ss.Close(ctx)
-		err := ss.DeleteSpaceStorage(ctx, "1")
+		var deletedHeads []string
+		ss.OnDeleteStorage(func(_ context.Context, spaceId string) { deletedHeads = append(deletedHeads, spaceId) })
+		_, err := ss.DeleteSpaceStorage(ctx, "1", SpaceStatusRemove)
 		require.NoError(t, err)
+		require.Equal(t, []string{"1"}, deletedHeads)
+	})
+	t.Run("delete stops with its context", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		spaceId := "space.1"
+		require.NoError(t, os.MkdirAll(ss.StoreDir(spaceId), 0o755))
+		require.ErrorIs(t, ss.TryLockAndDo(ctx, spaceId, func() error {
+			waitCtx, cancel := context.WithTimeout(ctx, time.Millisecond*20)
+			defer cancel()
+			// the second entry is free, but the context has ended by then
+			for _, id := range []string{spaceId, "space.2"} {
+				closed, err := ss.DeleteSpaceStorage(waitCtx, id, SpaceStatusMoved)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.False(t, closed)
+			}
+			return errNotDone
+		}), errNotDone)
+		require.DirExists(t, ss.StoreDir(spaceId))
 	})
 	t.Run("get stats", func(t *testing.T) {
 		ss := newStorageService(t)
@@ -657,7 +694,8 @@ func TestStorageService_DeleteQuarantined(t *testing.T) {
 	}
 
 	// also called after a hand-off
-	require.NoError(t, ss.DeleteSpaceStorage(ctx, "space.a"))
+	_, err := ss.DeleteSpaceStorage(ctx, "space.a", SpaceStatusMoved)
+	require.NoError(t, err)
 	require.Equal(t, 2, quarantined("space.a"))
 
 	require.NoError(t, ss.DeleteQuarantined("space.a"))
@@ -942,6 +980,163 @@ func (m mockConfigGetter) GetStorage() Config {
 }
 
 var ctx = context.Background()
+
+var errNotDone = errors.New("not done")
+
+// brokenIndex can't write a status.
+type brokenIndex struct {
+	IndexStorage
+}
+
+func (brokenIndex) SetSpaceStatus(context.Context, string, SpaceStatus, string) error {
+	return errNotDone
+}
+
+func TestStorageService_DeleteSpaceStorage_Exclusive(t *testing.T) {
+	const spaceId = "space.1"
+	// deleteWithWaiter deletes the space while another load of it waits
+	deleteWithWaiter := func(t *testing.T, ctx context.Context, ss *storageService, onWait func()) (waiter chan error, err error) {
+		waiter = make(chan error, 1)
+		ss.OnDeleteStorage(func(context.Context, string) {
+			go func() {
+				waiter <- ss.TryLockAndDo(context.Background(), spaceId, func() error {
+					t.Error("locked during the deletion")
+					return errNotDone
+				})
+			}()
+			synctest.Wait()
+			assert.Empty(t, waiter, "the load doesn't wait for the deletion")
+			onWait()
+		})
+		closed, err := ss.DeleteSpaceStorage(ctx, spaceId, SpaceStatusRemove)
+		assert.True(t, closed)
+		return
+	}
+	run := func(name string, test func(t *testing.T, ss *storageService)) {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ss := newStorageService(t)
+				defer ss.Close(ctx)
+				defer ss.cache.Close() // ends its GC goroutine
+				require.NoError(t, os.MkdirAll(ss.StoreDir(spaceId), 0o755))
+				test(t, ss)
+			})
+		})
+	}
+	run("other loads wait", func(t *testing.T, ss *storageService) {
+		waiter, err := deleteWithWaiter(t, ctx, ss, func() {})
+		require.NoError(t, err)
+		// they get the same answer as a load after the deletion
+		waitErr := <-waiter
+		_, err = ss.WaitSpaceStorage(ctx, spaceId)
+		require.Error(t, err)
+		require.Equal(t, err, waitErr)
+	})
+	run("other loads don't get the error of the deletion", func(t *testing.T, ss *storageService) {
+		ss.indexStorage = brokenIndex{ss.indexStorage}
+		waiter, err := deleteWithWaiter(t, ctx, ss, func() {})
+		require.ErrorIs(t, err, errNotDone)
+		require.ErrorIs(t, <-waiter, ErrLocked)
+	})
+	run("status is written after the context ended", func(t *testing.T, ss *storageService) {
+		deleteCtx, cancel := context.WithCancel(ctx)
+		waiter, err := deleteWithWaiter(t, deleteCtx, ss, cancel)
+		require.NoError(t, err)
+		// the cache repeats the load for the waiter then: the status refuses it
+		waitErr := <-waiter
+		require.Error(t, waitErr)
+		require.NotErrorIs(t, waitErr, ErrLocked)
+	})
+	run("moved keeps the status of an archiver that ended just before", func(t *testing.T, ss *storageService) {
+		deleted := make(chan error, 1)
+		require.ErrorIs(t, ss.TryLockAndDo(ctx, spaceId, func() error {
+			go func() {
+				_, err := ss.DeleteSpaceStorage(ctx, spaceId, SpaceStatusMoved)
+				deleted <- err
+			}()
+			synctest.Wait()
+			require.NoError(t, ss.indexStorage.SetSpaceStatus(ctx, spaceId, SpaceStatusArchived, ""))
+			return errNotDone
+		}), errNotDone)
+		require.NoError(t, <-deleted)
+		require.NoDirExists(t, ss.StoreDir(spaceId))
+		status, err := ss.indexStorage.SpaceStatus(ctx, spaceId)
+		require.NoError(t, err)
+		require.Equal(t, SpaceStatusArchived, status)
+	})
+	run("moved replaces a missing status", func(t *testing.T, ss *storageService) {
+		require.NoError(t, ss.indexStorage.UpdateHash(ctx, SpaceUpdate{SpaceId: spaceId, NewHash: "hash"}))
+		require.NoError(t, ss.indexStorage.Unindex(ctx, spaceId))
+		_, err := ss.DeleteSpaceStorage(ctx, spaceId, SpaceStatusMoved)
+		require.NoError(t, err)
+		// as Ok it would be fetched again
+		status, err := ss.indexStorage.SpaceStatus(ctx, spaceId)
+		require.NoError(t, err)
+		require.Equal(t, SpaceStatusMoved, status)
+	})
+	run("a load that fails is waited out", func(t *testing.T, ss *storageService) {
+		deleted := make(chan error, 1)
+		require.ErrorIs(t, ss.TryLockAndDo(ctx, spaceId, func() error {
+			go func() {
+				_, err := ss.DeleteSpaceStorage(ctx, spaceId, SpaceStatusRemove)
+				deleted <- err
+			}()
+			synctest.Wait()
+			assert.Empty(t, deleted, "deleted during another load")
+			return spacestorage.ErrSpaceStorageMissing
+		}), spacestorage.ErrSpaceStorageMissing)
+		require.NoError(t, <-deleted)
+		require.NoDirExists(t, ss.StoreDir(spaceId))
+	})
+}
+
+// cancelCache ends a context when a container is removed.
+type cancelCache struct {
+	ocache.OCache
+	cancel context.CancelFunc
+	// lost lets another remover win
+	lost bool
+}
+
+func (c cancelCache) Remove(ctx context.Context, id string) (ok bool, err error) {
+	defer c.cancel()
+	if c.lost {
+		return false, nil
+	}
+	return c.OCache.Remove(ctx, id)
+}
+
+func TestStorageService_DeleteSpaceStorage_Closed(t *testing.T) {
+	for _, lost := range []bool{true, false} {
+		ss := newStorageService(t)
+		payload := NewStorageCreatePayload(t)
+		spaceId := payload.SpaceHeaderWithId.Id
+		st, err := ss.CreateSpaceStorage(ctx, payload)
+		require.NoError(t, err)
+
+		// the time is up after the db was closed: the data stays
+		deleteCtx, cancel := context.WithCancel(ctx)
+		cache := ss.cache
+		ss.cache = cancelCache{OCache: cache, cancel: cancel, lost: lost}
+		closed, err := ss.DeleteSpaceStorage(deleteCtx, spaceId, SpaceStatusMoved)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, !lost, closed)
+		require.True(t, ss.SpaceExists(spaceId))
+
+		ss.cache = cache
+		_, err = st.StateStorage().GetState(ctx)
+		require.Equal(t, closed, err != nil, "closed tells whether the db is closed")
+		require.Equal(t, closed, IsClosed(st), "the space of an open db isn't evicted")
+		if closed {
+			// a load that found the container before it was closed
+			_, err = st.(*nodeStorage).cont.Acquire()
+			require.ErrorIs(t, err, ErrClosed)
+		}
+		require.NoError(t, st.Close(ctx))
+		require.NoError(t, ss.ForceRemove(spaceId))
+		require.NoError(t, ss.Close(ctx))
+	}
+}
 
 func newStorageService(t *testing.T) *storageService {
 	return newStorageServiceWithDir(t, t.TempDir())

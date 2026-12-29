@@ -87,17 +87,15 @@ func (mr *MockServiceMockRecorder) Close(ctx any) *gomock.Call {
 }
 
 // EvictSpace mocks base method.
-func (m *MockService) EvictSpace(ctx context.Context, id string) error {
+func (m *MockService) EvictSpace(id string) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "EvictSpace", ctx, id)
-	ret0, _ := ret[0].(error)
-	return ret0
+	m.ctrl.Call(m, "EvictSpace", id)
 }
 
 // EvictSpace indicates an expected call of EvictSpace.
-func (mr *MockServiceMockRecorder) EvictSpace(ctx, id any) *gomock.Call {
+func (mr *MockServiceMockRecorder) EvictSpace(id any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EvictSpace", reflect.TypeOf((*MockService)(nil).EvictSpace), ctx, id)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EvictSpace", reflect.TypeOf((*MockService)(nil).EvictSpace), id)
 }
 
 // GetSpace mocks base method.

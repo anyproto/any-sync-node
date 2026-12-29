@@ -205,6 +205,18 @@ func TestArchive_ForceArchive(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestArchive_check_StatusChanged(t *testing.T) {
+	fx := newFixture(t)
+	const spaceId = "moved.id"
+	fx.indexStorage.EXPECT().FindOldestInactiveSpace(ctx, gomock.Any(), 0).Return(spaceId, nil)
+	// the space is handed off before the archiver gets it
+	fx.storage.EXPECT().TryLockAndOpenDb(ctx, spaceId, gomock.Any()).Return(errors.New("unknown status"))
+	fx.indexStorage.EXPECT().SpaceStatus(ctx, spaceId).Return(nodestorage.SpaceStatusMoved, nil)
+	fx.indexStorage.EXPECT().FindOldestInactiveSpace(ctx, gomock.Any(), 0).Return("", anystore.ErrDocNotFound)
+	// no MarkError: the status stays
+	require.NoError(t, fx.Archive.(*archive).check(ctx))
+}
+
 func TestArchive_QueueRestore(t *testing.T) {
 	fx := newFixture(t)
 	spaceId := "eager.id"

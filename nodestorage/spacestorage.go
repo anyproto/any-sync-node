@@ -75,6 +75,18 @@ func (st *nodeStorage) OnHashChange(hash string) {
 	st.observer(st.Id(), hash)
 }
 
+// IsClosed reports whether the db was closed, also while the storage is in use.
+func (st *nodeStorage) IsClosed() bool {
+	return st.cont.closed()
+}
+
+// IsClosed reports whether the db of the storage was closed under its user, as by
+// the deletion of the space.
+func IsClosed(st spacestorage.SpaceStorage) bool {
+	s, ok := st.(interface{ IsClosed() bool })
+	return ok && s.IsClosed()
+}
+
 type hashObserver = func(spaceId, hash string)
 
 func newNodeStorage(spaceStorage spacestorage.SpaceStorage, cont *storageContainer, observer hashObserver) *nodeStorage {

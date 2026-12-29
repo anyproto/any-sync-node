@@ -70,7 +70,7 @@ func TestReconcile_SpaceClosed(t *testing.T) {
 	}
 	c.nodes[0].waitBroadcasts(t)
 	c.requireStayDifferent(t, spaceId)
-	require.NoError(t, c.nodes[0].spaces.EvictSpace(ctx, spaceId))
+	c.nodes[0].closeSpace(t, spaceId)
 
 	// The first head sync of a loaded space needs all owners, so the one that hangs shows that it isn't what helps.
 	// The other nodes know nothing of the change.
@@ -94,7 +94,7 @@ func TestReconcile_StreamQueueOverflow(t *testing.T) {
 	treeId := c.addTreeToAll(t, spaceId, owner)
 
 	// an update of a space that loads slowly holds up the stream for all spaces
-	require.NoError(t, c.nodes[1].spaces.EvictSpace(ctx, otherId))
+	c.nodes[1].closeSpace(t, otherId)
 	c.nodes[1].loads.close()
 	dialQueueDrops.Store(0)
 	streamQueueDrops.Store(0)

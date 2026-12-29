@@ -46,7 +46,10 @@ func New() Service {
 type Service interface {
 	GetSpace(ctx context.Context, id string) (NodeSpace, error)
 	PickSpace(ctx context.Context, id string) (NodeSpace, error)
-	EvictSpace(ctx context.Context, id string) error
+	// EvictSpace closes a space whose db is closed and removes it from the cache.
+	// A space that was loaded again on an open db stays. It doesn't wait: a load in
+	// flight has to end first.
+	EvictSpace(id string)
 	Cache() ocache.OCache
 	GetStats(ctx context.Context, id string, treeTop int) (nodestorage.SpaceStats, error)
 	// SetAclObserver registers a callback invoked with a spaceId whenever that
@@ -100,9 +103,37 @@ func (s *service) Run(ctx context.Context) (err error) {
 	return
 }
 
-func (s *service) EvictSpace(ctx context.Context, id string) (err error) {
-	_, err = s.spaceCache.Remove(ctx, id)
-	return
+func (s *service) EvictSpace(id string) {
+	go func() {
+		ctx := context.Background()
+		sp, err := s.pickSettled(ctx, id)
+		if err != nil || !nodestorage.IsClosed(sp.Storage()) {
+			return
+		}
+		ok, err := s.spaceCache.RemoveSame(ctx, id, sp)
+		if !ok {
+			return
+		}
+		log.Info("space evicted", zap.String("spaceId", id), zap.Error(err))
+	}()
+}
+
+// pickSettled returns the cached space. Pick alone misses a space that the cache
+// tries to close, and the space stays when it declines.
+func (s *service) pickSettled(ctx context.Context, id string) (NodeSpace, error) {
+	peeker := s.spaceCache.(ocache.Peeker)
+	for {
+		if err := peeker.WaitClosing(ctx, id); err != nil {
+			return nil, err
+		}
+		v, err := s.spaceCache.Pick(ctx, id)
+		if err == nil {
+			return v.(NodeSpace), nil
+		}
+		if _, state := peeker.Peek(id, false); state == ocache.PeekMiss {
+			return nil, err
+		}
+	}
 }
 
 func (s *service) PickSpace(ctx context.Context, id string) (NodeSpace, error) {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
 	"sync"
 	"time"
 
@@ -43,6 +44,10 @@ const (
 	SpaceStatusMoved
 )
 
+// SpaceStatusUnindexed stands for an entry without a status, or no entry, in the
+// from of ReplaceStatus. It's never stored, and SpaceStatus reads it as Ok.
+const SpaceStatusUnindexed SpaceStatus = -1
+
 var (
 	ErrUnknownSpaceId  = errors.New("unknown space id")
 	ErrNoDeletionLogId = errors.New("no last record id")
@@ -70,7 +75,10 @@ type IndexStorage interface {
 	ReadHashes(ctx context.Context, iterFunc func(update SpaceUpdate) (bool, error)) (err error)
 	ReadSpacesByStatus(ctx context.Context, status SpaceStatus, iterFunc func(spaceId string) (bool, error)) (err error)
 	SetSpaceStatus(ctx context.Context, spaceId string, status SpaceStatus, recId string) (err error)
-	SwapSpaceStatus(ctx context.Context, spaceId string, from, to SpaceStatus) (err error)
+	// ReplaceStatus sets the status to, if the current one is among from. Otherwise
+	// it changes nothing and returns false. An entry without a status doesn't count
+	// as Ok here: it matches SpaceStatusUnindexed.
+	ReplaceStatus(ctx context.Context, spaceId string, to SpaceStatus, from ...SpaceStatus) (ok bool, err error)
 	SpaceStatus(ctx context.Context, spaceId string) (status SpaceStatus, err error)
 	SpaceStatusEntry(ctx context.Context, spaceId string) (entry SpaceStatusEntry, err error)
 	MarkArchived(ctx context.Context, spaceId string, compressedSize, uncompressedSize int64) (err error)
@@ -246,22 +254,28 @@ func (d *indexStorage) SetSpaceStatus(ctx context.Context, spaceId string, statu
 		}
 		return v, false, nil
 	}))
+	if err != nil {
+		return
+	}
 	return tx.Commit()
 }
 
-// SwapSpaceStatus sets the status to to if it still is from, and fails for any
-// other status, for example when the space is being deleted. A space without a
-// status counts as Ok.
-func (d *indexStorage) SwapSpaceStatus(ctx context.Context, spaceId string, from, to SpaceStatus) (err error) {
-	_, err = d.spaceColl.UpsertId(ctx, spaceId, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.Value, modified bool, err error) {
-		if status := SpaceStatus(v.GetInt(statusKey)); status != from {
-			return v, false, fmt.Errorf("space status is %d", status)
+// ReplaceStatus reads and writes in one transaction, so a status that is written
+// meanwhile isn't lost.
+func (d *indexStorage) ReplaceStatus(ctx context.Context, spaceId string, to SpaceStatus, from ...SpaceStatus) (ok bool, err error) {
+	res, err := d.spaceColl.UpsertId(ctx, spaceId, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.Value, modified bool, err error) {
+		status := SpaceStatusUnindexed
+		if v.Get(statusKey) != nil {
+			status = SpaceStatus(v.GetInt(statusKey))
+		}
+		if !slices.Contains(from, status) {
+			return v, false, nil
 		}
 		v.Set(statusKey, a.NewNumberInt(int(to)))
 		v.Set(lastAccessKey, a.NewNumberInt(int(time.Now().Unix())))
 		return v, true, nil
 	}))
-	return err
+	return res.Modified > 0, err
 }
 
 // DeleteSpaceEntry removes the index entry entirely (unlike the deletion flow

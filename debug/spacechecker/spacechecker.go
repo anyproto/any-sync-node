@@ -16,6 +16,7 @@ import (
 	"github.com/anyproto/any-sync/nodeconf"
 	"go.uber.org/zap"
 
+	"github.com/anyproto/any-sync-node/nodespace"
 	"github.com/anyproto/any-sync-node/nodestorage"
 )
 
@@ -47,12 +48,14 @@ func New() SpaceChecker {
 
 type spaceChecker struct {
 	storageService nodestorage.NodeStorage
+	spaceService   nodespace.Service
 	coordClient    coordinatorclient.CoordinatorClient
 	nodeConf       nodeconf.Service
 }
 
 func (s *spaceChecker) Init(a *app.App) (err error) {
 	s.storageService = a.MustComponent(spacestorage.CName).(nodestorage.NodeStorage)
+	s.spaceService = a.MustComponent(nodespace.CName).(nodespace.Service)
 	s.coordClient = a.MustComponent(coordinatorclient.CName).(coordinatorclient.CoordinatorClient)
 	s.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
 	return nil
@@ -112,11 +115,15 @@ func (s *spaceChecker) Fix(ctx context.Context, spaceId string) (Result, error) 
 	// coordStatus: removed, localStatus: not removed or storageExists: true - remove space and switch local status
 	// also handles case when local entry doesn't exist (localStatus: unknown)
 	case coordStatus == "removed" && (localStatus != "removed" || storageExists):
+		closed, err := s.storageService.DeleteSpaceStorage(ctx, spaceId, nodestorage.SpaceStatusRemove)
+		if closed {
+			// a loaded space would go on syncing without its db
+			s.spaceService.EvictSpace(spaceId)
+		}
+		if err != nil {
+			return res, fmt.Errorf("delete space storage: %w", err)
+		}
 		if storageExists {
-			err = s.storageService.DeleteSpaceStorage(ctx, spaceId)
-			if err != nil && !errors.Is(err, spacestorage.ErrSpaceStorageMissing) {
-				return res, fmt.Errorf("delete space storage: %w", err)
-			}
 			res.Log = append(res.Log, "fix: deleted space storage")
 		}
 		if err = s.storageService.DeleteQuarantined(spaceId); err != nil {
@@ -125,10 +132,6 @@ func (s *spaceChecker) Fix(ctx context.Context, spaceId string) (Result, error) 
 			res.Log = append(res.Log, fmt.Sprintf("fix: can't delete quarantined stores: %s", err))
 		}
 		if localStatus != "removed" {
-			err = indexStorage.SetSpaceStatus(ctx, spaceId, nodestorage.SpaceStatusRemove, "")
-			if err != nil {
-				return res, fmt.Errorf("set status removed: %w", err)
-			}
 			res.Log = append(res.Log, "fix: set local status to removed")
 		}
 		res.IsFixed = true

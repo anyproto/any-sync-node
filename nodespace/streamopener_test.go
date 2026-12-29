@@ -60,7 +60,7 @@ func (s *stubSpaceGetter) GetSpace(ctx context.Context, id string) (NodeSpace, e
 }
 
 func (s *stubSpaceGetter) PickSpace(context.Context, string) (NodeSpace, error) { return nil, nil }
-func (s *stubSpaceGetter) EvictSpace(context.Context, string) error             { return nil }
+func (s *stubSpaceGetter) EvictSpace(string)                                    {}
 func (s *stubSpaceGetter) Cache() ocache.OCache                                 { return nil }
 func (s *stubSpaceGetter) SetAclObserver(func(spaceId string))                  {}
 

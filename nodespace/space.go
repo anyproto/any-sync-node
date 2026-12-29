@@ -2,6 +2,7 @@ package nodespace
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/app/logger"
@@ -17,6 +18,13 @@ import (
 
 type NodeSpace interface {
 	commonspace.Space
+}
+
+// IsClosed reports whether the space was closed. What was built on it, like a
+// tree, uses its closed storage and is of no use anymore.
+func IsClosed(sp NodeSpace) bool {
+	s, ok := sp.(interface{ IsClosed() bool })
+	return ok && s.IsClosed()
 }
 
 func newNodeSpace(cc commonspace.Space, consClient consensusclient.Service, nodeStorage nodestorage.NodeStorage, onAclUpdate func(spaceId string)) (*nodeSpace, error) {
@@ -35,6 +43,7 @@ type nodeSpace struct {
 	nodeStorage nodestorage.NodeStorage
 	onAclUpdate func(spaceId string)
 	log         logger.CtxLogger
+	closed      atomic.Bool
 }
 
 func (s *nodeSpace) AddConsensusRecords(recs []*consensusproto.RawRecordWithId) {
@@ -82,6 +91,7 @@ func (s *nodeSpace) Init(ctx context.Context) (err error) {
 
 func (s *nodeSpace) TryClose(objectTTL time.Duration) (close bool, err error) {
 	if close, err = s.Space.TryClose(objectTTL); close {
+		s.closed.Store(true)
 		unwatchErr := s.consClient.UnWatch(s.Id())
 		if unwatchErr != nil {
 			s.log.Warn("failed to unwatch space", zap.Error(unwatchErr))
@@ -91,11 +101,17 @@ func (s *nodeSpace) TryClose(objectTTL time.Duration) (close bool, err error) {
 }
 
 func (s *nodeSpace) Close() (err error) {
-	err = s.consClient.UnWatch(s.Id())
-	if err != nil {
-		s.log.Warn("failed to unwatch space", zap.Error(err))
+	s.closed.Store(true)
+	// first of all end the sync: UnWatch waits when the consensus stream stalls
+	err = s.Space.Close()
+	if unwatchErr := s.consClient.UnWatch(s.Id()); unwatchErr != nil {
+		s.log.Warn("failed to unwatch space", zap.Error(unwatchErr))
 	}
-	return s.Space.Close()
+	return
+}
+
+func (s *nodeSpace) IsClosed() bool {
+	return s.closed.Load()
 }
 
 const (

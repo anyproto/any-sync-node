@@ -8,6 +8,7 @@ import (
 )
 
 var errNoValidCopy = errors.New("no responsible node could provide a valid copy")
+var errStatusChanged = errors.New("space status changed meanwhile")
 
 type repairerStat struct {
 	// errored is the number of responsible spaces in Error status after the

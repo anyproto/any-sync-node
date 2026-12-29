@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/anyproto/any-sync/commonspace/mock_commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl/mock_syncacl"
@@ -95,4 +96,18 @@ func TestNodeSpace_Init(t *testing.T) {
 		)
 		require.NoError(t, s.Init(context.Background()))
 	})
+}
+
+func TestNodeSpace_IsClosed(t *testing.T) {
+	s, sp, cons := newTestSpace(t)
+	sp.EXPECT().TryClose(time.Second).Return(false, nil)
+	_, err := s.TryClose(time.Second)
+	require.NoError(t, err)
+	require.False(t, IsClosed(s))
+
+	sp.EXPECT().TryClose(time.Second).Return(true, nil)
+	cons.EXPECT().UnWatch(testSpaceId).Return(nil)
+	_, err = s.TryClose(time.Second)
+	require.NoError(t, err)
+	require.True(t, IsClosed(s))
 }
