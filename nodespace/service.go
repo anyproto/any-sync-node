@@ -36,6 +36,9 @@ const nodeArchiveCName = "node.archive"
 
 var log = logger.NewNamed(CName)
 
+// errDeletedSpace keeps the code of ErrSpaceMissing for the remote peers
+var errDeletedSpace = fmt.Errorf("space is deleted or will be: %w", spacesyncproto.ErrSpaceMissing)
+
 func New() Service {
 	return &service{}
 }
@@ -186,6 +189,9 @@ func (s *service) loadSpace(ctx context.Context, id string) (value ocache.Object
 		SyncStatus: syncstatus.NewNoOpSyncStatus(),
 	})
 	if err != nil {
+		if errors.Is(err, nodestorage.ErrStatusDeleted) {
+			return nil, errDeletedSpace
+		}
 		if errors.Is(err, spacestorage.ErrSpaceStorageMissing) {
 			return nil, spacesyncproto.ErrSpaceIsDeleted
 		}

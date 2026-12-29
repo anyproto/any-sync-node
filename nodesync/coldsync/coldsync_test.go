@@ -80,6 +80,14 @@ func TestColdSync_Sync(t *testing.T) {
 		err := fxC.Sync(ctx, "id", peerId)
 		require.ErrorIs(t, rpcerr.Unwrap(err), spacesyncproto.ErrSpaceMissing)
 	})
+	t.Run("space deleted on the peer", func(t *testing.T) {
+		fxC, fxS, peerId := makeClientServer(t)
+		defer fxC.Finish(t)
+		defer fxS.Finish(t)
+		require.NoError(t, fxS.store.IndexStorage().SetSpaceStatus(ctx, "id", nodestorage.SpaceStatusRemove, ""))
+		err := fxC.Sync(ctx, "id", peerId)
+		require.ErrorIs(t, rpcerr.Unwrap(err), spacesyncproto.ErrSpaceMissing)
+	})
 	t.Run("unsupported storage request", func(t *testing.T) {
 		fxC, fxS, peerId := makeClientServer(t)
 		defer fxC.Finish(t)

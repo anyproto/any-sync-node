@@ -202,6 +202,11 @@ func (r *repairer) repairSpace(spaceId string) (err error) {
 			// cancelled: that says nothing about the db
 			return ipErr
 		}
+		if errors.Is(ipErr, nodestorage.ErrStatusDeleted) || errors.Is(ipErr, nodestorage.ErrStatusRefused) {
+			// the db wasn't opened because of a status that may have changed again,
+			// for example by a deletion that is cancelled
+			return ipErr
+		}
 		if status, sErr := index.SpaceStatus(ctx, spaceId); sErr != nil || status != nodestorage.SpaceStatusOk {
 			// for example deleted meanwhile: the db isn't ours to move any more
 			return errors.Join(ipErr, sErr)

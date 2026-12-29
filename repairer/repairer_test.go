@@ -75,6 +75,19 @@ func TestRepairer_RepairSpace(t *testing.T) {
 
 		assert.ErrorIs(t, fx.repairSpace(spaceId), interrupted)
 	})
+	t.Run("a status that is gone again kept the db closed: the db stays", func(t *testing.T) {
+		for _, statusErr := range []error{nodestorage.ErrStatusDeleted, nodestorage.ErrStatusRefused} {
+			fx := newFixture(t)
+			fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusError, NewHash: "someHash"}, nil)
+			fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusOk, []nodestorage.SpaceStatus{nodestorage.SpaceStatusError}).Return(true, nil)
+			fx.storage.EXPECT().SpaceExists(spaceId).Return(true)
+			fx.storage.EXPECT().IndexSpace(gomock.Any(), spaceId, true).Return(statusErr)
+			fx.indexStorage.EXPECT().SpaceStatus(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusOk, nil).AnyTimes()
+			fx.indexStorage.EXPECT().ReplaceStatus(gomock.Any(), spaceId, nodestorage.SpaceStatusError, []nodestorage.SpaceStatus{nodestorage.SpaceStatusOk, nodestorage.SpaceStatusUnindexed}).Return(true, nil)
+
+			assert.ErrorIs(t, fx.repairSpace(spaceId), statusErr)
+		}
+	})
 	t.Run("deleted since the cycle started: nothing is touched", func(t *testing.T) {
 		fx := newFixture(t)
 		fx.indexStorage.EXPECT().SpaceStatusEntry(gomock.Any(), spaceId).Return(nodestorage.SpaceStatusEntry{Status: nodestorage.SpaceStatusRemovePrepare, NewHash: "someHash"}, nil)
