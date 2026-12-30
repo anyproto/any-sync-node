@@ -214,18 +214,38 @@ line. With the error `store has no collections` the db holds no data. Either a
 client disconnected while it was creating the space, or a power loss took the
 data: a new db keeps it in the WAL until the first checkpoint.
 
-**Dbs that lost their data in a power loss.** The index still has the hash of such
-a space, so node sync would see no difference. At start, before it serves
-requests, the node looks for these dbs and quarantines them as above. It checks
-only the spaces that were last used up to 15 minutes before the latest use in the
-index, at most 50,000 of them, and only dbs of up to 64 KB, not counting the WAL.
-If the clock once ran ahead, a last use in the future can hide the other spaces
-from it. It logs `looked for empty stores` with the counts. A db that this search
-misses is found when it is opened.
+**Dbs that lost data in a power loss.** The index syncs each commit and a space db at
+the level `normal` doesn't, so after a power loss the index can have the hash of
+changes that the db has lost. The node would look in sync and nobody would send them
+again. So the index marks each hash that it gets as unsynced (`us`). When the node
+closes a db, SQLite syncs it and deletes the WAL, unless another process uses the db,
+and then the mark goes away with the next batch of hashes that goes into the index,
+or when the node stops. At start, before it serves requests, the node reads the hash
+from the db of each marked space and corrects the index. These are mostly the spaces
+that were changed and still open when the node stopped. A db that has a WAL keeps the
+mark until the space is changed and closed again.
 
-The search also drops the index status of such a space whose `store.db` is gone.
+A db that turns out to be empty goes to the quarantine as above. A damaged one is
+found when it is opened. For the spaces that an older version used last and didn't
+mark, the start looks for such dbs too: among those that were last used up to 15
+minutes before the latest use in the index, at most 50,000 of them, and only dbs of
+up to 64 KB, not counting the WAL. If the clock once ran ahead, a last use in the
+future can hide the other spaces from it. A db that this search misses is found when
+it is opened.
+
+The start logs `checked the stores` with the counts: `unsynced` had a mark,
+`corrected` had another hash than the index, `dropped` were empty or gone and are out
+of the index, and `failed` couldn't be read. Those with a mark are checked again at
+the next start. If a correction can't be written, the start fails. An older version
+sets no marks, but keeps those that are there. A wrong hash without a mark stays
+until the next change of the space. So after a power loss start this version before
+you go back to an older one. With `anyStoreSynchronous: off` a db that was closed
+within about 30 seconds before the power loss can be missed, because nothing syncs
+it.
+
+The start also drops the index status of such a space whose `store.db` is gone.
 If its directory is gone too, only the `dropped` count shows it. The drain then
-doesn't mark the space `Moved`, and an archive object of it stays. If the search
+doesn't mark the space `Moved`, and an archive object of it stays. If the start
 misses a space without `store.db`, an open doesn't clear its hash: the node goes on
 looking in sync until a client pushes the space or, with archiving enabled, the
 archiver sets `Error` and the repairer pulls it.
