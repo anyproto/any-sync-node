@@ -816,15 +816,32 @@ func TestStorageService_emptyStore(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, sqlitex.ExecuteScript(conn, fmt.Sprintf("CREATE TABLE data (id); PRAGMA user_version = %d;", version), nil))
 			require.NoError(t, conn.Close())
-			require.NoError(t, ss.IndexStorage().UpdateHash(ctx, SpaceUpdate{SpaceId: spaceId, NewHash: "hash"}))
+			update := SpaceUpdate{SpaceId: spaceId, NewHash: "hash"}
+			require.NoError(t, ss.IndexStorage().UpdateHash(ctx, update))
 
-			require.NoError(t, ss.dropEmptyStores(ctx))
+			require.NoError(t, ss.checkStores(ctx, map[string]SpaceUpdate{spaceId: update}))
 			_, err = ss.WaitSpaceStorage(ctx, spaceId)
 			require.ErrorIs(t, err, anystore.ErrIncompatibleVersion)
 			assert.True(t, ss.SpaceExists(spaceId))
 			assert.Equal(t, []string{"hash"}, indexedHashes(t, ss, spaceId))
 		})
 	}
+	t.Run("a store of any-store v2 is kept", func(t *testing.T) {
+		ss := newStorageService(t)
+		defer ss.Close(ctx)
+		const spaceId = "spaceId"
+		require.NoError(t, os.MkdirAll(ss.StoreDir(spaceId), 0o755))
+		data := append([]byte("any-store v2 fmt"), make([]byte, 100_000)...)
+		require.NoError(t, os.WriteFile(ss.dbPath(spaceId), data, 0o644))
+		update := SpaceUpdate{SpaceId: spaceId, NewHash: "hash"}
+		require.NoError(t, ss.IndexStorage().UpdateHash(ctx, update))
+
+		require.NoError(t, ss.checkStores(ctx, map[string]SpaceUpdate{spaceId: update}))
+		_, err := ss.WaitSpaceStorage(ctx, spaceId)
+		require.ErrorIs(t, err, anystore.ErrV2Database)
+		assert.True(t, ss.SpaceExists(spaceId))
+		assert.Equal(t, []string{"hash"}, indexedHashes(t, ss, spaceId))
+	})
 	t.Run("a request that ends meanwhile leaves the space missing", func(t *testing.T) {
 		ss := newStorageService(t)
 		defer ss.Close(ctx)

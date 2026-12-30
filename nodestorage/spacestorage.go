@@ -72,6 +72,7 @@ type nodeStorage struct {
 }
 
 func (st *nodeStorage) OnHashChange(hash string) {
+	st.cont.setHash(hash)
 	st.observer(st.Id(), hash)
 }
 

@@ -2,15 +2,17 @@
 package nodestorage
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	anystore "github.com/anyproto/any-store"
@@ -24,7 +26,6 @@ import (
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/util/slice"
 	"github.com/anyproto/go-sqlite"
-	"github.com/anyproto/go-sqlite/sqlitex"
 	"go.uber.org/zap"
 )
 
@@ -50,6 +51,8 @@ var (
 	// ErrStoreEmpty is returned for a fetched copy, and for a store that can't be taken
 	// away. Otherwise a space whose store held no data is just missing.
 	ErrStoreEmpty = errors.New("store has no collections")
+	// errStillIndexed means that the node would go on vouching for a lost store.
+	errStillIndexed = errors.New("can't take the lost store out of the index")
 )
 
 const (
@@ -65,8 +68,8 @@ const (
 	// finds the empty stores that the search misses.
 	emptyStoreWindow = 15 * time.Minute
 	maxRecentSpaces  = 50_000
-	// emptyStoreWorkers is how many stores the search looks at at the same time.
-	emptyStoreWorkers = 16
+	// storeCheckWorkers is how many stores the start checks at the same time.
+	storeCheckWorkers = 16
 )
 
 func New() NodeStorage {
@@ -187,6 +190,8 @@ func (s *storageService) Init(a *app.App) (err error) {
 		if err := s.indexStorage.UpdateHash(context.Background(), updates...); err != nil {
 			log.Error("failed to update hashes", zap.Error(err))
 		}
+		// a synced update is no change, and its hash can be an old one
+		updates = slices.DeleteFunc(updates, func(update SpaceUpdate) bool { return update.Synced })
 		if s.onWriteHash != nil {
 			for _, update := range updates {
 				s.onWriteHash(context.Background(), update.SpaceId, update.NewHash)
@@ -238,28 +243,33 @@ func (s *storageService) Run(ctx context.Context) (err error) {
 		log.Error("failed to open index storage", zap.Error(err))
 		return err
 	}
-	// before anything changes the times of the last use or reads the hashes
-	if err = s.dropEmptyStores(ctx); err != nil {
-		log.Error("failed to look for empty stores", zap.Error(err))
+	var (
+		currentIds []string
+		// the entries whose hash the store may have lost
+		unsynced = map[string]SpaceUpdate{}
+	)
+	err = s.indexStorage.ReadHashes(ctx, func(update SpaceUpdate) (bool, error) {
+		currentIds = append(currentIds, update.SpaceId)
+		if !update.Synced {
+			unsynced[update.SpaceId] = update
+		}
+		return true, nil
+	})
+	if err != nil {
+		log.Error("failed to read hashes", zap.Error(err))
+		return err
+	}
+	// before anything changes the times of the last use or uses the hashes
+	if err = s.checkStores(ctx, unsynced); err != nil {
+		log.Error("failed to check the stores", zap.Error(err))
+		return err
 	}
 	allIds, err := s.AllSpaceIds()
 	if err != nil {
 		log.Error("failed to get all space ids", zap.Error(err))
 		return err
 	}
-	var (
-		toUpdate   []string
-		currentIds = make([]string, 0, len(allIds))
-	)
-	err = s.indexStorage.ReadHashes(ctx, func(update SpaceUpdate) (bool, error) {
-		currentIds = append(currentIds, update.SpaceId)
-		return true, nil
-	})
-	_, toUpdate = slice.DifferenceRemovedAdded(currentIds, allIds)
-	if err != nil {
-		log.Error("failed to read hashes", zap.Error(err))
-		return err
-	}
+	_, toUpdate := slice.DifferenceRemovedAdded(currentIds, allIds)
 	for _, id := range toUpdate {
 		err := s.IndexSpace(ctx, id, false)
 		if err != nil {
@@ -412,7 +422,7 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 			return nil, err
 		}
 		info = debugInfoIsCreate
-		cont = newStorageContainer(db, id)
+		cont = s.newContainer(db, id)
 		return cont, nil
 	} else {
 		info = debugInfoIsOpen
@@ -425,7 +435,7 @@ func (s *storageService) loadFunc(ctx context.Context, id string) (value ocache.
 		}
 		return nil, s.dropIfDamaged(ctx, id, err)
 	}
-	cont = newStorageContainer(db, id)
+	cont = s.newContainer(db, id)
 
 	if fn, ok := ctx.Value(doAfterOpen).(DoAfterOpenFunc); ok {
 		if err = fn(db); err != nil {
@@ -475,69 +485,97 @@ func (s *storageService) dropIfDamaged(ctx context.Context, id string, cause err
 	return ErrStoreDamaged
 }
 
-// isEmptyStore reports whether the db was read and holds no table but any-store's
-// own: any-store makes them before it adds the first collection, so a power loss
-// can leave them alone. It doesn't change a store that has data: a read-only
-// close leaves the log there.
-func isEmptyStore(dbPath string) (empty bool, err error) {
-	conn, err := sqlite.OpenConn(dbPath, sqlite.OpenReadOnly)
-	if err != nil {
-		return false, err
-	}
-	defer conn.Close()
-	// by default it would wait for a lock without a limit, and the start with it
-	conn.SetBusyTimeout(time.Second)
-	stmt, _, err := conn.PrepareTransient("SELECT count(*) FROM sqlite_master WHERE tbl_name NOT IN ('_system_collections', '_system_indexes')")
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Finalize()
-	others, err := sqlitex.ResultInt(stmt)
-	return err == nil && others == 0, err
-}
-
-// dropEmptyStores moves the stores that a power loss left without data to the
-// quarantine, so that the node doesn't vouch for them. It looks only at the spaces
-// that were in use shortly before the node stopped, because there can be millions
-// of others.
-func (s *storageService) dropEmptyStores(ctx context.Context) (err error) {
+// checkStores looks at the stores from which a power loss may have taken something,
+// so that the node doesn't vouch for it: the unsynced ones, and those that were in use
+// shortly before the node stopped, because an older version marks none. There can be
+// millions of others. The index gets the hash that an unsynced store has, and a store
+// without data goes to the quarantine.
+func (s *storageService) checkStores(ctx context.Context, unsynced map[string]SpaceUpdate) (err error) {
 	started := time.Now()
 	ids, err := s.indexStorage.RecentSpaces(ctx, emptyStoreWindow, maxRecentSpaces)
 	if err != nil {
 		return err
 	}
+	ids = slices.AppendSeq(ids, maps.Keys(unsynced))
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
 	var (
-		wg              sync.WaitGroup
-		limiter         = make(chan struct{}, emptyStoreWorkers)
-		dropped, failed atomic.Uint32
+		wg      sync.WaitGroup
+		limiter = make(chan struct{}, storeCheckWorkers)
+
+		mu                         sync.Mutex
+		dropped, corrected, failed int
+		updates                    []SpaceUpdate
+		indexErr                   error
 	)
 	for _, id := range ids {
-		if err = ctx.Err(); err != nil {
+		if ctx.Err() != nil {
 			break
 		}
 		limiter <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-limiter }()
-			isDropped, dropErr := s.dropIfEmpty(ctx, id)
-			if isDropped {
-				dropped.Add(1)
+			var (
+				stored    SpaceUpdate
+				isDropped bool
+				checkErr  error
+			)
+			entry, isUnsynced := unsynced[id]
+			if isUnsynced {
+				stored, isDropped, checkErr = s.checkUnsynced(ctx, id)
+			} else {
+				isDropped, checkErr = s.dropIfEmpty(ctx, id)
 			}
-			// a failing disk can break all of them: one error is enough for the log
-			if dropErr != nil && failed.Add(1) == 1 {
-				log.Error("can't check if a store is empty", zap.String("spaceId", id), zap.Error(dropErr))
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case checkErr != nil:
+				if errors.Is(checkErr, errStillIndexed) {
+					indexErr = checkErr
+				}
+				// a failing disk can break all of them: one error is enough for the log
+				if failed++; failed == 1 {
+					log.Error("can't check a store", zap.String("spaceId", id), zap.Error(checkErr))
+				}
+			case isDropped:
+				dropped++
+			case isUnsynced:
+				if stored.NewHash != entry.NewHash {
+					corrected++
+					// the time of the last use stays as it was
+					updates = append(updates, SpaceUpdate{SpaceId: id, NewHash: stored.NewHash, Updated: entry.Updated})
+				}
+				if stored.Synced {
+					updates = append(updates, stored)
+				}
 			}
 		})
 	}
 	wg.Wait()
-	log.Info("looked for empty stores", zap.Int("recentSpaces", len(ids)), zap.Uint32("dropped", dropped.Load()),
-		zap.Uint32("failed", failed.Load()), zap.Duration("dur", time.Since(started)))
-	return err
+	if err = cmp.Or(ctx.Err(), indexErr); err == nil && len(updates) > 0 {
+		err = s.indexStorage.UpdateHash(ctx, updates...)
+	}
+	if err != nil {
+		return err
+	}
+	log.Info("checked the stores", zap.Int("spaces", len(ids)), zap.Int("unsynced", len(unsynced)), zap.Int("dropped", dropped),
+		zap.Int("corrected", corrected), zap.Int("failed", failed), zap.Duration("dur", time.Since(started)))
+	return nil
 }
 
-// dropIfEmpty also drops a space whose store.db is gone. It doesn't open the store:
-// any-store waits for a lock without a limit, and the start with it. Nothing else
-// uses the store before Run ends. If a step fails, all stays as it was, and the
-// next start or open tries again.
+// checkUnsynced returns the hash that a store has now, and whether it is synced. A
+// store that is missing or empty is dropped. Whether one is damaged shows when it is
+// opened: SQLite takes a store of any-store v2 for a damaged one too.
+func (s *storageService) checkUnsynced(ctx context.Context, id string) (stored SpaceUpdate, dropped bool, err error) {
+	stored.SpaceId = id
+	stored.NewHash, stored.Synced, err = readClosedStore(s.dbPath(id), id)
+	if errors.Is(err, ErrStoreEmpty) || errors.Is(err, os.ErrNotExist) {
+		dropped, err = s.dropStore(ctx, id)
+	}
+	return stored, dropped, err
+}
+
+// dropIfEmpty also drops a space whose store.db is gone.
 func (s *storageService) dropIfEmpty(ctx context.Context, id string) (dropped bool, err error) {
 	info, err := os.Stat(s.dbPath(id))
 	if err == nil {
@@ -550,6 +588,14 @@ func (s *storageService) dropIfEmpty(ctx context.Context, id string) (dropped bo
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
+	return s.dropStore(ctx, id)
+}
+
+// dropStore is for the start: nothing else uses the store before Run ends. If a step
+// fails, all stays as it was, and the next start or open tries again. It moves the
+// store first: the next start would open one without an index entry with any-store,
+// which waits for a lock without a limit.
+func (s *storageService) dropStore(ctx context.Context, id string) (dropped bool, err error) {
 	quarantinePath, moveErr := s.moveToQuarantine(id)
 	if moveErr != nil && !errors.Is(moveErr, os.ErrNotExist) {
 		return false, moveErr
@@ -558,7 +604,7 @@ func (s *storageService) dropIfEmpty(ctx context.Context, id string) (dropped bo
 		if moveErr == nil {
 			err = errors.Join(err, os.Rename(quarantinePath, s.StoreDir(id)))
 		}
-		return false, err
+		return false, fmt.Errorf("%w: %w", errStillIndexed, err)
 	}
 	if moveErr == nil {
 		log.Error("damaged space store quarantined", zap.String("spaceId", id), zap.String("path", quarantinePath), zap.Error(ErrStoreEmpty))
@@ -647,6 +693,7 @@ func (s *storageService) IndexSpace(ctx context.Context, spaceId string, setHead
 		log.Error("can't update hash", zap.String("spaceId", spaceId), zap.Error(err))
 		return
 	}
+	ss.(*nodeStorage).cont.setHash(state.NewHash)
 	if setHead && s.onWriteHash != nil {
 		s.onWriteHash(ctx, spaceId, state.NewHash)
 	}
@@ -927,18 +974,50 @@ type storageContainer struct {
 	mx        sync.Mutex
 	id        string
 	debugInfo string
+	// hash is the last one that went from this db to the index, if any
+	hash string
+	// onClosed gets the hash when the db is closed
+	onClosed  func(spaceId, hash string)
 	created   time.Time
 	handlers  int
 	isClosing bool
 	closeCh   chan struct{}
 }
 
-func newStorageContainer(db anystore.DB, id string) *storageContainer {
+func (s *storageService) newContainer(db anystore.DB, id string) *storageContainer {
 	return &storageContainer{
-		db:      db,
-		id:      id,
-		created: time.Now(),
+		db:       db,
+		id:       id,
+		onClosed: s.onStoreClosed,
+		created:  time.Now(),
 	}
+}
+
+// onStoreClosed tells the index that the closed store has synced the hash. The cache
+// still holds the space, so nobody can have opened the store again.
+func (s *storageService) onStoreClosed(spaceId, hash string) {
+	if isSynced, _ := isStoreSynced(s.dbPath(spaceId)); isSynced {
+		s.updater.AddSynced(SpaceUpdate{SpaceId: spaceId, NewHash: hash, Updated: time.Now(), Synced: true})
+	}
+}
+
+func (s *storageContainer) setHash(hash string) {
+	s.mx.Lock()
+	defer s.mx.Unlock()
+	s.hash = hash
+}
+
+func (s *storageContainer) closeDb() (err error) {
+	if err = s.db.Close(); err != nil {
+		return err
+	}
+	s.mx.Lock()
+	hash := s.hash
+	s.mx.Unlock()
+	if hash != "" {
+		s.onClosed(s.id, hash)
+	}
+	return nil
 }
 
 // Close closes the db also when it is in use. Acquire fails from then on.
@@ -949,7 +1028,7 @@ func (s *storageContainer) Close() (err error) {
 	s.closeCh = ch
 	s.mx.Unlock()
 	defer close(ch)
-	return s.db.Close()
+	return s.closeDb()
 }
 
 func (s *storageContainer) closed() bool {
@@ -986,12 +1065,9 @@ func (s *storageContainer) TryClose(objectTTL time.Duration) (res bool, err erro
 	s.isClosing = true
 	s.closeCh = make(chan struct{})
 	ch := s.closeCh
-	db := s.db
 	s.mx.Unlock()
-	if db != nil {
-		if err := db.Close(); err != nil {
-			log.Warn("failed to close db", zap.Error(err))
-		}
+	if err := s.closeDb(); err != nil {
+		log.Warn("failed to close db", zap.Error(err))
 	}
 	close(ch)
 	return true, nil

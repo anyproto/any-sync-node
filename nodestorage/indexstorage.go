@@ -66,6 +66,10 @@ const (
 	archiveSizeCompressedKey   = "asc"
 	archiveSizeUncompressedKey = "asu"
 	errorKey                   = "err"
+	// unsyncedKey marks a hash that a power loss can still take from the store: the
+	// index syncs each commit and a store doesn't. Each hash comes with the mark, and
+	// SpaceUpdate.Synced removes it.
+	unsyncedKey = "us"
 
 	lastDeletionIdKey = "lastDeletionId"
 )
@@ -115,10 +119,19 @@ func (d *indexStorage) UpdateHash(ctx context.Context, updates ...SpaceUpdate) (
 
 	for _, update := range updates {
 		_, err = d.spaceColl.UpsertId(ctx, update.SpaceId, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.Value, modified bool, err error) {
+			if update.Synced {
+				// a later hash isn't synced yet
+				if !v.GetBool(unsyncedKey) || v.GetString(newHashKey) != update.NewHash {
+					return v, false, nil
+				}
+				v.Del(unsyncedKey)
+				return v, true, nil
+			}
 			if update.Updated.IsZero() {
 				update.Updated = time.Now()
 			}
 			v.Set(newHashKey, a.NewString(update.NewHash))
+			v.Set(unsyncedKey, a.NewTrue())
 			v.Del(oldHashKey)
 			v.Set(lastAccessKey, a.NewNumberFloat64(float64(update.Updated.Unix())))
 			if v.Get(statusKey) == nil {
@@ -156,12 +169,14 @@ func (d *indexStorage) ReadHashes(ctx context.Context, iterFunc func(update Spac
 			SpaceId: doc.Value().GetString("id"),
 			NewHash: doc.Value().GetString(newHashKey),
 			Updated: time.Unix(int64(doc.Value().GetInt(lastAccessKey)), 0),
+			// an archived space has no store that could lose it
+			Synced: !doc.Value().GetBool(unsyncedKey) || doc.Value().GetInt(statusKey) != int(SpaceStatusOk),
 		})
 		if err != nil || !cont {
 			return err
 		}
 	}
-	return nil
+	return iter.Err()
 }
 
 func (d *indexStorage) ReadSpacesByStatus(ctx context.Context, status SpaceStatus, iterFunc func(spaceId string) (bool, error)) (err error) {
