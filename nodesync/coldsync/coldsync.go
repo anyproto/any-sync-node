@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
@@ -98,8 +99,23 @@ func (c *coldSync) coldSync(ctx context.Context, spaceId, peerId string) (err er
 				return err
 			}
 		}
-		return os.Rename(rd.dir, c.storage.StoreDir(spaceId))
+		return c.install(rd.dir, spaceId)
 	})
+}
+
+// install moves a pulled copy to its place. A crash can leave the space's
+// directory there without store.db, and it would stop the rename.
+func (c *coldSync) install(copyDir, spaceId string) (err error) {
+	dir := c.storage.StoreDir(spaceId)
+	if _, err = os.Stat(filepath.Join(dir, "store.db")); err == nil {
+		return ErrSpaceExistsLocally
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err = os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return os.Rename(copyDir, dir)
 }
 
 func (c *coldSync) ColdSyncHandle(req *nodesyncproto.ColdSyncRequest, stream nodesyncproto.DRPCNodeSync_ColdSyncStream) error {

@@ -66,6 +66,10 @@ const (
 	archiveSizeCompressedKey   = "asc"
 	archiveSizeUncompressedKey = "asu"
 	errorKey                   = "err"
+	// unsyncedKey marks a hash that a power loss can still take from the store: the
+	// index syncs each commit and a store doesn't. Each hash comes with the mark, and
+	// SpaceUpdate.Synced removes it.
+	unsyncedKey = "us"
 
 	lastDeletionIdKey = "lastDeletionId"
 )
@@ -89,6 +93,7 @@ type IndexStorage interface {
 	DeletionLogId(ctx context.Context) (id string, err error)
 	SetDeletionLogId(ctx context.Context, id string) (err error)
 	FindOldestInactiveSpace(ctx context.Context, olderThan time.Duration, skip int) (spaceId string, err error)
+	RecentSpaces(ctx context.Context, window time.Duration, limit uint) (spaceIds []string, err error)
 
 	UpdateLastAccess(ctx context.Context, spaceId string) (err error)
 	Close() (err error)
@@ -114,10 +119,19 @@ func (d *indexStorage) UpdateHash(ctx context.Context, updates ...SpaceUpdate) (
 
 	for _, update := range updates {
 		_, err = d.spaceColl.UpsertId(ctx, update.SpaceId, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.Value, modified bool, err error) {
+			if update.Synced {
+				// a later hash isn't synced yet
+				if !v.GetBool(unsyncedKey) || v.GetString(newHashKey) != update.NewHash {
+					return v, false, nil
+				}
+				v.Del(unsyncedKey)
+				return v, true, nil
+			}
 			if update.Updated.IsZero() {
 				update.Updated = time.Now()
 			}
 			v.Set(newHashKey, a.NewString(update.NewHash))
+			v.Set(unsyncedKey, a.NewTrue())
 			v.Del(oldHashKey)
 			v.Set(lastAccessKey, a.NewNumberFloat64(float64(update.Updated.Unix())))
 			if v.Get(statusKey) == nil {
@@ -155,12 +169,14 @@ func (d *indexStorage) ReadHashes(ctx context.Context, iterFunc func(update Spac
 			SpaceId: doc.Value().GetString("id"),
 			NewHash: doc.Value().GetString(newHashKey),
 			Updated: time.Unix(int64(doc.Value().GetInt(lastAccessKey)), 0),
+			// an archived space has no store that could lose it
+			Synced: !doc.Value().GetBool(unsyncedKey) || doc.Value().GetInt(statusKey) != int(SpaceStatusOk),
 		})
 		if err != nil || !cont {
 			return err
 		}
 	}
-	return nil
+	return iter.Err()
 }
 
 func (d *indexStorage) ReadSpacesByStatus(ctx context.Context, status SpaceStatus, iterFunc func(spaceId string) (bool, error)) (err error) {
@@ -446,6 +462,44 @@ func (d *indexStorage) FindOldestInactiveSpace(ctx context.Context, olderThan ti
 	spaceId = doc.Value().GetString("id")
 
 	return spaceId, nil
+}
+
+// RecentSpaces returns the spaces with the status Ok that were used within window
+// of the latest use in the index, the latest first and at most limit. At start
+// that is shortly before the node stopped. It reads only the entries of these
+// spaces.
+func (d *indexStorage) RecentSpaces(ctx context.Context, window time.Duration, limit uint) (spaceIds []string, err error) {
+	iter, err := d.latestSpaces(limit).Iter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	var cutoff int
+	for iter.Next() {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		doc, err := iter.Doc()
+		if err != nil {
+			return nil, err
+		}
+		lastAccess := doc.Value().GetInt(lastAccessKey)
+		if len(spaceIds) == 0 {
+			cutoff = lastAccess - int(window.Seconds())
+		}
+		if lastAccess < cutoff {
+			break
+		}
+		spaceIds = append(spaceIds, doc.Value().GetString("id"))
+	}
+	return spaceIds, iter.Err()
+}
+
+func (d *indexStorage) latestSpaces(limit uint) anystore.Query {
+	return d.spaceColl.Find(query.Key{
+		Path:   []string{statusKey},
+		Filter: query.NewComp(query.CompOpEq, int(SpaceStatusOk)),
+	}).Sort("-" + lastAccessKey).Limit(limit)
 }
 
 func (d *indexStorage) Close() (err error) {

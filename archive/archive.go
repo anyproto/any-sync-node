@@ -404,12 +404,17 @@ func (a *archive) check(ctx context.Context) error {
 				skip++
 				continue
 			}
-			status, sErr := indexStore.SpaceStatus(ctx, spaceId)
-			if sErr != nil {
-				return sErr
+			entry, eErr := indexStore.SpaceStatusEntry(ctx, spaceId)
+			if eErr != nil {
+				return eErr
 			}
-			if status != nodestorage.SpaceStatusOk {
+			if entry.Status != nodestorage.SpaceStatusOk {
 				// deleted or handed off since it was selected: the new status stays
+				continue
+			}
+			if entry.Unindexed && !nodestorage.IsDamaged(err) {
+				// an open found no data in the store: Error would refuse a new copy. The
+				// index doesn't return the space again
 				continue
 			}
 			a.stat.archiveError.Add(1)

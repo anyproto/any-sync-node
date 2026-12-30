@@ -42,6 +42,22 @@ func TestNodeHead_Run(t *testing.T) {
 		defer fx.Finish(t)
 		assert.Len(t, fx.NodeHead.(*nodeHead).partitions, 1)
 	})
+	t.Run("a store lost its last changes in a power loss", func(t *testing.T) {
+		dir := t.TempDir()
+		fx := newFixture(t, dir)
+		store := fx.a.MustComponent(nodestorage.CName).(nodestorage.NodeStorage)
+		spaceId := nodestorage.CreateIndexedStorage(t, store, nodestorage.NewStorageCreatePayload(t), "aa")
+		require.NoError(t, store.ForceRemove(spaceId))
+		// the index still has the hash of a change that the store has lost
+		require.NoError(t, store.IndexStorage().UpdateHash(ctx, nodestorage.SpaceUpdate{SpaceId: spaceId, NewHash: "bb"}))
+		fx.Finish(t)
+
+		fx = newFixture(t, dir)
+		defer fx.Finish(t)
+		head, err := fx.GetHead(spaceId)
+		require.NoError(t, err)
+		assert.Equal(t, "aa", head, "the node vouches for the lost change")
+	})
 	t.Run("many spaces", func(t *testing.T) {
 		tmpDir, err := os.MkdirTemp("", "")
 		require.NoError(t, err)

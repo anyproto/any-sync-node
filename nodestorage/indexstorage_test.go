@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -303,4 +304,40 @@ func TestIndexStorage_ReplaceStatus(t *testing.T) {
 	status, err := index.SpaceStatus(ctx, "failed")
 	require.NoError(t, err)
 	require.Equal(t, SpaceStatusMoved, status)
+}
+
+func TestIndexStorage_RecentSpaces(t *testing.T) {
+	fx, err := createTestIndexStorage(ctx, t.TempDir())
+	require.NoError(t, err)
+	defer fx.Close()
+	ids, err := fx.RecentSpaces(ctx, time.Minute, 10)
+	require.NoError(t, err)
+	assert.Empty(t, ids)
+
+	lastUse := time.Now().Add(-time.Hour)
+	for id, before := range map[string]time.Duration{
+		"last":          0,
+		"in window":     time.Minute,
+		"before window": time.Minute + time.Second,
+		"archived":      0,
+	} {
+		require.NoError(t, fx.UpdateHash(ctx, SpaceUpdate{SpaceId: id, NewHash: "hash", Updated: lastUse.Add(-before)}))
+	}
+	require.NoError(t, fx.MarkArchived(ctx, "archived", 1, 1))
+	ids, err = fx.RecentSpaces(ctx, time.Minute, 10)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"last", "in window"}, ids)
+	ids, err = fx.RecentSpaces(ctx, time.Minute, 1)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"last"}, ids)
+
+	// a node can hold millions of spaces: the query must neither read nor sort all of them
+	explain, err := fx.(*indexStorage).latestSpaces(10).Explain(ctx)
+	require.NoError(t, err)
+	plan := strings.Join(explain.SqliteExplain, "\n")
+	assert.Contains(t, plan, "SEARCH")
+	assert.Contains(t, plan, "USING INDEX")
+	assert.NotContains(t, plan, "SCAN")
+	assert.NotContains(t, plan, "TEMP B-TREE")
+	t.Log(plan)
 }

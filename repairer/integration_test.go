@@ -50,6 +50,24 @@ func TestIntegration_RepairFlows(t *testing.T) {
 		assert.Contains(t, quarantined[0].Name(), spaceId)
 		fx.assertRepairedOnA(t, spaceId)
 	})
+	t.Run("corrupted db that can't be moved: keep Error and try again", func(t *testing.T) {
+		fx := newIntFixture(t)
+		spaceId := fx.genSpaceOnB(t)
+		fx.corruptSpaceOnA(t, spaceId)
+		quarantine := filepath.Join(fx.dirA, ".quarantine")
+		require.NoError(t, os.WriteFile(quarantine, nil, 0o644))
+		for range 2 {
+			fx.repairerA.repairCycle()
+			assert.Equal(t, uint32(1), fx.repairerA.stat.errored.Load())
+			status, err := fx.storageA.IndexStorage().SpaceStatus(ctx, spaceId)
+			require.NoError(t, err)
+			require.Equal(t, nodestorage.SpaceStatusError, status)
+		}
+		require.NoError(t, os.Remove(quarantine))
+		fx.repairerA.repairCycle()
+		assert.Zero(t, fx.repairerA.stat.errored.Load())
+		fx.assertRepairedOnA(t, spaceId)
+	})
 	t.Run("corrupted db, no copy elsewhere: keep Error", func(t *testing.T) {
 		fx := newIntFixture(t)
 		const spaceId = "only.here"
@@ -67,6 +85,31 @@ func TestIntegration_RepairFlows(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, quarantined, 1)
 	})
+	for name, cancelled := range map[string]bool{
+		"empty store, no copy elsewhere: the space can come back":                false,
+		"empty store, cancelled while it is moved away: the space can come back": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newIntFixture(t)
+			payload := nodestorage.NewStorageCreatePayload(t)
+			spaceId := nodestorage.CreateIndexedStorage(t, fx.storageA, payload, "lost")
+			nodestorage.CutPower(t, fx.storageA, spaceId)
+			require.NoError(t, fx.storageA.IndexStorage().MarkError(ctx, spaceId, "incompatible version"))
+			if cancelled {
+				fx.storageA.OnDeleteStorage(func(context.Context, string) { fx.repairerA.runCtxCancel() })
+			}
+
+			require.NoError(t, fx.repairerA.repairSpace(spaceId))
+			require.Equal(t, cancelled, fx.repairerA.runCtx.Err() != nil)
+			// the entry stays: it keeps the archive object
+			entry, err := fx.storageA.IndexStorage().SpaceStatusEntry(ctx, spaceId)
+			require.NoError(t, err)
+			assert.True(t, entry.Unindexed)
+			store, err := fx.storageA.CreateSpaceStorage(ctx, payload)
+			require.NoError(t, err)
+			require.NoError(t, store.Close(ctx))
+		})
+	}
 	t.Run("db damaged while in use, opened by the archiver: replaced from neighbor", func(t *testing.T) {
 		fx := newIntFixture(t)
 		spaceId := fx.genSpaceOnB(t)

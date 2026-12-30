@@ -73,6 +73,46 @@ func TestColdSync_Sync(t *testing.T) {
 		require.NoDirExists(t, copyDir)
 		require.NoDirExists(t, fxC.store.StoreDir(store.Id()))
 	})
+	t.Run("a directory without store.db is replaced", func(t *testing.T) {
+		fxC, fxS, peerId := makeClientServer(t)
+		defer fxC.Finish(t)
+		defer fxS.Finish(t)
+		store := nodestorage.GenStorage(t, fxS.store, 1, 1)
+		defer store.Close(ctx)
+		// left when a power loss or a crash interrupts the creation or the removal of a store
+		require.NoError(t, os.MkdirAll(fxC.store.StoreDir(store.Id()), 0o755))
+		require.NoError(t, fxC.Sync(ctx, store.Id(), peerId))
+		pulled, err := fxC.store.SpaceStorage(ctx, store.Id())
+		require.NoError(t, err)
+		require.NoError(t, pulled.Close(ctx))
+	})
+	t.Run("a store that is there is kept", func(t *testing.T) {
+		fxC, fxS, peerId := makeClientServer(t)
+		defer fxC.Finish(t)
+		defer fxS.Finish(t)
+		store := nodestorage.GenStorage(t, fxS.store, 1, 1)
+		defer store.Close(ctx)
+		dbPath := filepath.Join(fxC.store.StoreDir(store.Id()), "store.db")
+		require.NoError(t, os.MkdirAll(filepath.Dir(dbPath), 0o755))
+		require.NoError(t, os.WriteFile(dbPath, []byte("local"), 0o644))
+		// not Sync: it looks for the store before the pull
+		require.ErrorIs(t, fxC.ColdSync.(*coldSync).coldSync(ctx, store.Id(), peerId), ErrSpaceExistsLocally)
+		data, err := os.ReadFile(dbPath)
+		require.NoError(t, err)
+		require.Equal(t, "local", string(data))
+	})
+	t.Run("nothing is removed when store.db can't be looked up", func(t *testing.T) {
+		fxC, fxS, peerId := makeClientServer(t)
+		defer fxC.Finish(t)
+		defer fxS.Finish(t)
+		store := nodestorage.GenStorage(t, fxS.store, 1, 1)
+		defer store.Close(ctx)
+		// a file in the place of the directory: the lookup fails, but not with "not found"
+		require.NoError(t, os.WriteFile(fxC.store.StoreDir(store.Id()), nil, 0o644))
+		var lookupErr *os.PathError
+		require.ErrorAs(t, fxC.Sync(ctx, store.Id(), peerId), &lookupErr)
+		require.FileExists(t, fxC.store.StoreDir(store.Id()))
+	})
 	t.Run("space missing", func(t *testing.T) {
 		fxC, fxS, peerId := makeClientServer(t)
 		defer fxC.Finish(t)
